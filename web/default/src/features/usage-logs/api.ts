@@ -17,8 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { AxiosRequestConfig } from 'axios'
+
 import { api } from '@/lib/api'
-import { buildQueryParams } from './lib/utils'
+
 import type {
   GetLogsParams,
   GetLogsResponse,
@@ -34,6 +35,16 @@ import type {
 // ============================================================================
 // Generic API Helpers
 // ============================================================================
+
+function buildQueryParams(params: Record<string, unknown>): URLSearchParams {
+  const queryParams = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') {
+      queryParams.append(key, String(value))
+    }
+  }
+  return queryParams
+}
 
 function buildApiPath(endpoint: string, isAdmin: boolean): string {
   return isAdmin ? endpoint : `${endpoint}/self`
@@ -79,7 +90,7 @@ export const getAllLogs = (
 ) => fetchLogs('/api/log', params, true, config)
 
 export const getUserLogs = (
-  params: Omit<GetLogsParams, 'username' | 'channel'> = {},
+  params: Omit<GetLogsParams, 'username' | 'channel' | 'is_stream'> = {},
   config?: AxiosRequestConfig
 ) => fetchLogs('/api/log', params, false, config)
 
@@ -101,7 +112,7 @@ export const getLogStats = (params: GetLogStatsParams = {}) =>
   fetchLogStats('/api/log', params, true)
 
 export const getUserLogStats = (
-  params: Omit<GetLogStatsParams, 'username' | 'channel'> = {}
+  params: Omit<GetLogStatsParams, 'username' | 'channel' | 'is_stream'> = {}
 ) => fetchLogStats('/api/log', params, false)
 
 export async function getTokenUsageStats(

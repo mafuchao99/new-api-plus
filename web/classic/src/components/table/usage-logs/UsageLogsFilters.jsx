@@ -120,6 +120,20 @@ const LogsFilters = ({
                 pure
                 size='small'
               />
+              <Form.Select
+                field='is_stream'
+                aria-label={t('流式模式')}
+                placeholder={t('流式模式')}
+                className='w-full'
+                showClear
+                pure
+                size='small'
+              >
+                <Form.Select.Option value='true'>{t('流')}</Form.Select.Option>
+                <Form.Select.Option value='false'>
+                  {t('非流')}
+                </Form.Select.Option>
+              </Form.Select>
             </>
           )}
         </div>

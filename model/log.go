@@ -447,7 +447,18 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 }
 
-func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, startIdx int, num int, channel int, group string, requestId string, upstreamRequestId string) (logs []*Log, total int64, err error) {
+func filterLogsByStreamMode(tx *gorm.DB, isStream *bool) *gorm.DB {
+	if isStream == nil {
+		return tx
+	}
+	if *isStream {
+		return tx.Where("logs.is_stream = ?", true)
+	}
+	// Older rows with no stream flag are displayed as non-streaming logs.
+	return tx.Where("(logs.is_stream = ? OR logs.is_stream IS NULL)", false)
+}
+
+func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, startIdx int, num int, channel int, group string, requestId string, upstreamRequestId string, isStream *bool) (logs []*Log, total int64, err error) {
 	var tx *gorm.DB
 	if logType == LogTypeUnknown {
 		tx = LOG_DB
@@ -482,6 +493,7 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 	if group != "" {
 		tx = tx.Where("logs."+logGroupCol+" = ?", group)
 	}
+	tx = filterLogsByStreamMode(tx, isStream)
 	err = tx.Model(&Log{}).Count(&total).Error
 	if err != nil {
 		return nil, 0, err
@@ -636,6 +648,7 @@ type TokenUsageStatQuery struct {
 	RequestId         string
 	UpstreamRequestId string
 	UserId            int
+	IsStream          *bool
 }
 
 func GetTokenUsageStats(query TokenUsageStatQuery) ([]TokenUsageStat, error) {
@@ -676,6 +689,7 @@ func GetTokenUsageStats(query TokenUsageStatQuery) ([]TokenUsageStat, error) {
 	if query.UpstreamRequestId != "" {
 		tx = tx.Where("upstream_request_id = ?", query.UpstreamRequestId)
 	}
+	tx = filterLogsByStreamMode(tx, query.IsStream)
 
 	var aggregates []tokenUsageAggregate
 	if err := tx.Group("token_id").Order("quota DESC").Scan(&aggregates).Error; err != nil {
@@ -750,7 +764,7 @@ func GetTokenUsageStats(query TokenUsageStatQuery) ([]TokenUsageStat, error) {
 	return stats, nil
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, isStream *bool) (stat Stat, err error) {
 	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
 
 	// 为rpm和tpm创建单独的查询
@@ -789,6 +803,8 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 
 	tx = tx.Where("type = ?", LogTypeConsume)
 	rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
+	tx = filterLogsByStreamMode(tx, isStream)
+	rpmTpmQuery = filterLogsByStreamMode(rpmTpmQuery, isStream)
 
 	// 只统计最近60秒的rpm和tpm
 	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())

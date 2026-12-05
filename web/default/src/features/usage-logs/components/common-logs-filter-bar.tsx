@@ -105,6 +105,7 @@ function buildSearchSourceKey(values: {
   username?: unknown
   requestId?: unknown
   upstreamRequestId?: unknown
+  isStream?: boolean
   type?: unknown
 }) {
   return [
@@ -117,6 +118,7 @@ function buildSearchSourceKey(values: {
     values.username,
     values.requestId,
     values.upstreamRequestId,
+    values.isStream,
     Array.isArray(values.type) ? values.type.join(',') : values.type,
   ]
     .map((value) => String(value ?? ''))
@@ -157,6 +159,7 @@ export function CommonLogsFilterBar<TData>(
       username: searchParams.username,
       requestId: searchParams.requestId,
       upstreamRequestId: searchParams.upstreamRequestId,
+      isStream: isAdmin ? searchParams.isStream : undefined,
       type: searchParams.type,
     }
     const filters: CommonLogFilters = {
@@ -171,6 +174,7 @@ export function CommonLogsFilterBar<TData>(
       username: searchParams.username || undefined,
       requestId: searchParams.requestId || undefined,
       upstreamRequestId: searchParams.upstreamRequestId || undefined,
+      isStream: sourceValues.isStream,
     }
     return {
       sourceKey: buildSearchSourceKey(sourceValues),
@@ -187,7 +191,9 @@ export function CommonLogsFilterBar<TData>(
     searchParams.username,
     searchParams.requestId,
     searchParams.upstreamRequestId,
+    searchParams.isStream,
     searchParams.type,
+    isAdmin,
   ])
   const [draft, setDraft] = useState<CommonLogDraft>(() => searchState)
   const activeDraft =
@@ -196,7 +202,10 @@ export function CommonLogsFilterBar<TData>(
   const logType = activeDraft.logType
 
   const handleChange = useCallback(
-    (field: keyof CommonLogFilters, value: Date | string | undefined) => {
+    (
+      field: keyof CommonLogFilters,
+      value: Date | string | boolean | undefined
+    ) => {
       setDraft((current) => {
         const base =
           current.sourceKey === searchState.sourceKey ? current : searchState
@@ -343,8 +352,13 @@ export function CommonLogsFilterBar<TData>(
     !!filters.upstreamRequestId
 
   const hasTypeFilter = logType !== LOG_TYPE_ALL_VALUE
+  const hasStreamFilter = isAdmin && filters.isStream !== undefined
   const hasAdditionalFilters =
-    !!filters.model || !!filters.group || hasTypeFilter || hasExpandedFilters
+    !!filters.model ||
+    !!filters.group ||
+    hasTypeFilter ||
+    hasStreamFilter ||
+    hasExpandedFilters
 
   const expandedFilterCount = [
     filters.token,
@@ -364,6 +378,13 @@ export function CommonLogsFilterBar<TData>(
           )
         )
       : null
+  let exportLabel = t('Export CSV')
+  if (isExporting) {
+    exportLabel =
+      exportProgressPercent === null
+        ? t('Exporting...')
+        : t('Exporting {{percent}}%', { percent: exportProgressPercent })
+  }
   const logTypeItems = useMemo(
     () =>
       LOG_TYPE_FILTERS.map((type) => ({
@@ -374,6 +395,15 @@ export function CommonLogsFilterBar<TData>(
   )
   const logTypeLabel =
     logTypeItems.find((type) => type.value === logType)?.label ?? t('All Types')
+  const streamModeItems = [
+    { value: 'all', label: t('All') },
+    { value: 'stream', label: t('Streaming') },
+    { value: 'non-stream', label: t('Non-stream') },
+  ]
+  let streamMode = 'all'
+  if (filters.isStream !== undefined) {
+    streamMode = filters.isStream ? 'stream' : 'non-stream'
+  }
 
   const statsBar = (
     <div className='flex flex-wrap items-center gap-2'>
@@ -443,13 +473,7 @@ export function CommonLogsFilterBar<TData>(
         disabled={isExporting || isExportingByKey || fetchingLogs > 0}
       >
         {isExporting ? <Loader2 className='animate-spin' /> : <Download />}
-        {isExporting
-          ? exportProgressPercent !== null
-            ? t('Exporting {{percent}}%', {
-                percent: exportProgressPercent,
-              })
-            : t('Exporting...')
-          : t('Export CSV')}
+        {exportLabel}
       </Button>
     </>
   )
@@ -516,6 +540,37 @@ export function CommonLogsFilterBar<TData>(
             {LOG_TYPE_FILTERS.map((type) => (
               <SelectItem key={type.value} value={type.value}>
                 {t(type.label)}
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+    </LogsFilterField>
+  )
+  const streamModeFilter = isAdmin && (
+    <LogsFilterField>
+      <Select
+        items={streamModeItems}
+        value={streamMode}
+        onValueChange={(value) =>
+          handleChange(
+            'isStream',
+            value === 'stream' || value === 'non-stream'
+              ? value === 'stream'
+              : undefined
+          )
+        }
+      >
+        <SelectTrigger aria-label={t('Stream Mode')}>
+          <SelectValue>
+            {streamMode === 'all' ? t('Stream Mode') : undefined}
+          </SelectValue>
+        </SelectTrigger>
+        <SelectContent alignItemWithTrigger={false}>
+          <SelectGroup>
+            {streamModeItems.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {item.label}
               </SelectItem>
             ))}
           </SelectGroup>
@@ -594,6 +649,7 @@ export function CommonLogsFilterBar<TData>(
             {modelFilter}
             {groupFilter}
             {typeFilter}
+            {streamModeFilter}
           </>
         }
         advancedFilters={advancedFilters}
@@ -603,12 +659,14 @@ export function CommonLogsFilterBar<TData>(
             {modelFilter}
             {groupFilter}
             {typeFilter}
+            {streamModeFilter}
             {advancedFilters}
           </>
         }
         mobileFilterCount={
-          [filters.model, filters.group, hasTypeFilter].filter(Boolean).length +
-          expandedFilterCount
+          [filters.model, filters.group, hasTypeFilter, hasStreamFilter].filter(
+            Boolean
+          ).length + expandedFilterCount
         }
         hasAdvancedActiveFilters={hasExpandedFilters}
         advancedFilterCount={expandedFilterCount}

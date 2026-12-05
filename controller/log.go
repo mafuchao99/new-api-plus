@@ -15,6 +15,18 @@ const logExportBatchSize = 500
 
 var logExportLocks sync.Map
 
+func logStreamFilter(c *gin.Context) (*bool, error) {
+	value := c.Query("is_stream")
+	if value == "" {
+		return nil, nil
+	}
+	isStream, err := strconv.ParseBool(value)
+	if err != nil {
+		return nil, err
+	}
+	return &isStream, nil
+}
+
 func acquireLogExportLock(c *gin.Context, isAdmin bool) (func(), bool) {
 	scope := "user"
 	if isAdmin {
@@ -30,6 +42,11 @@ func acquireLogExportLock(c *gin.Context, isAdmin bool) (func(), bool) {
 }
 
 func GetAllLogs(c *gin.Context) {
+	isStream, err := logStreamFilter(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
@@ -41,7 +58,7 @@ func GetAllLogs(c *gin.Context) {
 	group := c.Query("group")
 	requestId := c.Query("request_id")
 	upstreamRequestId := c.Query("upstream_request_id")
-	logs, total, err := model.GetAllLogs(logType, startTimestamp, endTimestamp, modelName, username, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), channel, group, requestId, upstreamRequestId)
+	logs, total, err := model.GetAllLogs(logType, startTimestamp, endTimestamp, modelName, username, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), channel, group, requestId, upstreamRequestId, isStream)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -91,6 +108,15 @@ func SearchUserLogs(c *gin.Context) {
 }
 
 func exportLogs(c *gin.Context, isAdmin bool) {
+	var isStream *bool
+	if isAdmin {
+		var err error
+		isStream, err = logStreamFilter(c)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	release, ok := acquireLogExportLock(c, isAdmin)
 	if !ok {
 		common.ApiErrorMsg(c, "log export already in progress")
@@ -117,7 +143,7 @@ func exportLogs(c *gin.Context, isAdmin bool) {
 			err  error
 		)
 		if isAdmin {
-			logs, _, err = model.GetAllLogs(logType, startTimestamp, endTimestamp, modelName, username, tokenName, startIdx, logExportBatchSize, channel, group, requestId, upstreamRequestId)
+			logs, _, err = model.GetAllLogs(logType, startTimestamp, endTimestamp, modelName, username, tokenName, startIdx, logExportBatchSize, channel, group, requestId, upstreamRequestId, isStream)
 		} else {
 			logs, _, err = model.GetUserLogs(userId, logType, startTimestamp, endTimestamp, modelName, tokenName, startIdx, logExportBatchSize, group, requestId, upstreamRequestId)
 		}
@@ -176,6 +202,11 @@ func GetLogByKey(c *gin.Context) {
 }
 
 func GetLogsStat(c *gin.Context) {
+	isStream, err := logStreamFilter(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
@@ -184,7 +215,7 @@ func GetLogsStat(c *gin.Context) {
 	modelName := c.Query("model_name")
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
-	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, isStream)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -211,7 +242,7 @@ func GetLogsSelfStat(c *gin.Context) {
 	modelName := c.Query("model_name")
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
-	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, nil)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -231,6 +262,11 @@ func GetLogsSelfStat(c *gin.Context) {
 }
 
 func GetTokenUsageStats(c *gin.Context) {
+	isStream, err := logStreamFilter(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
@@ -246,6 +282,7 @@ func GetTokenUsageStats(c *gin.Context) {
 		Group:             c.Query("group"),
 		RequestId:         c.Query("request_id"),
 		UpstreamRequestId: c.Query("upstream_request_id"),
+		IsStream:          isStream,
 	})
 	if err != nil {
 		common.ApiError(c, err)
