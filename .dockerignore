@@ -13,3 +13,15 @@ docs
 /web/classic/node_modules
 /web/classic/dist
 !THIRD-PARTY-LICENSES.md
+
+# Deployment data, backups, and local environment files
+/data
+/logs
+/pg_data
+/mysql_data
+/clickhouse_data
+/backups
+/recovery
+/.env
+/.env.*
+!/.env.example
