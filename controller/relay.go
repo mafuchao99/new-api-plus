@@ -216,6 +216,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			err := service.TrackRouteSwitchAttempt(c.Request.Context(), service.RouteSwitchAttempt{
 				TokenId: relayInfo.TokenId, ChannelId: channel.Id, ChannelName: channel.Name,
 				RouteSlotId: common.GetContextKeyInt(c, constant.ContextKeyRouteSlotId),
+				RouteLineId: common.GetContextKeyInt(c, constant.ContextKeyRouteLineId),
 				RouteLine:   common.GetContextKeyString(c, constant.ContextKeyRouteLineName),
 				RequestId:   relayInfo.RequestId, ModelName: relayInfo.OriginModelName,
 				RequestPath: c.Request.URL.Path, IsStream: requestIsStream,

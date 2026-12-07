@@ -534,6 +534,10 @@ func (token *Token) UpdateWithRouteOverrides(overrides []ApiKeyRouteOverrideInpu
 			"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry").Updates(token).Error; err != nil {
 			return err
 		}
+		overrides, err := preserveAutomaticallyLockedRoutesTx(tx, token.Id, overrides)
+		if err != nil {
+			return err
+		}
 		return replaceTokenRouteOverridesTx(tx, token.Id, overrides)
 	})
 }

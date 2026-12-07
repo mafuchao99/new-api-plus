@@ -116,6 +116,7 @@ func migrateTokenControllerRouteTestDB(t *testing.T, db *gorm.DB) {
 		&model.RouteLineModelPrice{},
 		&model.ChannelRouteBinding{},
 		&model.ApiKeyRouteOverride{},
+		&model.RouteSwitchOverride{},
 	); err != nil {
 		t.Fatalf("failed to migrate route policy tables: %v", err)
 	}

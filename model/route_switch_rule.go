@@ -22,11 +22,16 @@ const (
 	RouteSwitchAutoRestored   = "auto_restored"
 	RouteSwitchManualRestored = "manual_restored"
 	RouteSwitchSkipped        = "skipped"
+
+	// Zero already marks an inactive override. Keep permanent overrides distinct
+	// from restored rows, while exposing zero as the record's lack of a deadline.
+	routeSwitchPermanentExpiry = -1
 )
 
 type RouteSwitchRuleConfig struct {
 	Name           string `json:"name" gorm:"size:128;not null"`
 	ChannelId      int    `json:"channel_id" gorm:"index;not null"`
+	SourceLineId   int    `json:"source_line_id"`
 	RequestType    string `json:"request_type" gorm:"size:16;not null"`
 	WindowSeconds  int    `json:"window_seconds"`
 	Threshold      int    `json:"threshold"`
@@ -34,6 +39,7 @@ type RouteSwitchRuleConfig struct {
 	TargetLineId   int    `json:"target_line_id"`
 	Mode           string `json:"mode" gorm:"size:16;not null"`
 	RestoreMinutes int    `json:"restore_minutes"`
+	LockOnSwitch   bool   `json:"lock_on_switch"`
 	Enabled        bool   `json:"enabled"`
 }
 
@@ -47,6 +53,7 @@ type RouteSwitchRule struct {
 type RouteSwitchRuleView struct {
 	RouteSwitchRule
 	ChannelName    string `json:"channel_name"`
+	SourceLineName string `json:"source_line_name"`
 	SlotName       string `json:"slot_name"`
 	TargetLineName string `json:"target_line_name"`
 	Hits24h        int    `json:"hits_24h"`
@@ -69,6 +76,7 @@ type RouteSwitchRecord struct {
 	WindowSeconds int    `json:"window_seconds"`
 	RequestType   string `json:"request_type" gorm:"size:16"`
 	Mode          string `json:"mode" gorm:"size:16"`
+	LockOnSwitch  bool   `json:"lock_on_switch"`
 	Status        string `json:"status" gorm:"size:20;index:idx_route_switch_records_status_expiry"`
 	CreatedAt     int64  `json:"created_at" gorm:"index"`
 	ExpiresAt     int64  `json:"expires_at" gorm:"index:idx_route_switch_records_status_expiry"`
@@ -87,6 +95,7 @@ type RouteSwitchOverride struct {
 	ChannelId    int
 	RecordId     int `gorm:"index"`
 	ExpiresAt    int64
+	LockOnSwitch bool
 }
 
 type RouteSwitchOption struct {
@@ -148,8 +157,9 @@ func ListRouteSwitchRules(ctx context.Context, now int64) ([]RouteSwitchRuleView
 	rules := make([]RouteSwitchRuleView, 0)
 	db := DB.WithContext(ctx)
 	err := db.Model(&RouteSwitchRule{}).
-		Select("route_switch_rules.*, COALESCE(channels.name, '') AS channel_name, COALESCE(route_slots.name, '') AS slot_name, COALESCE(route_lines.name, '') AS target_line_name").
+		Select("route_switch_rules.*, COALESCE(channels.name, '') AS channel_name, COALESCE(source_lines.name, '') AS source_line_name, COALESCE(route_slots.name, '') AS slot_name, COALESCE(route_lines.name, '') AS target_line_name").
 		Joins("LEFT JOIN channels ON channels.id = route_switch_rules.channel_id").
+		Joins("LEFT JOIN route_lines AS source_lines ON source_lines.id = route_switch_rules.source_line_id").
 		Joins("LEFT JOIN route_slots ON route_slots.id = route_switch_rules.route_slot_id").
 		Joins("LEFT JOIN route_lines ON route_lines.id = route_switch_rules.target_line_id").
 		Order("route_switch_rules.id DESC").Scan(&rules).Error
@@ -163,7 +173,7 @@ func ListRouteSwitchRules(ctx context.Context, now int64) ([]RouteSwitchRuleView
 		ActiveCount int
 	}
 	err = db.Model(&RouteSwitchRecord{}).
-		Select("rule_id, SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS hits24h, MAX(created_at) AS last_hit_at, SUM(CASE WHEN status = ? AND expires_at > ? THEN 1 ELSE 0 END) AS active_count", now-86400, RouteSwitchActive, now).
+		Select("rule_id, SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS hits24h, MAX(created_at) AS last_hit_at, SUM(CASE WHEN status = ? AND (expires_at = 0 OR expires_at > ?) THEN 1 ELSE 0 END) AS active_count", now-86400, RouteSwitchActive, now).
 		Group("rule_id").Scan(&stats).Error
 	if err != nil {
 		return nil, 0, err
@@ -198,7 +208,7 @@ func SaveRouteSwitchRule(ctx context.Context, id int, config RouteSwitchRuleConf
 		return rule.Id, err
 	}
 	result := db.Model(&RouteSwitchRule{}).Where("id = ?", id).
-		Select("name", "channel_id", "request_type", "window_seconds", "threshold", "route_slot_id", "target_line_id", "mode", "restore_minutes", "enabled", "revision").
+		Select("name", "channel_id", "source_line_id", "request_type", "window_seconds", "threshold", "route_slot_id", "target_line_id", "mode", "restore_minutes", "lock_on_switch", "enabled", "revision").
 		Updates(&rule)
 	if result.Error == nil && result.RowsAffected == 0 {
 		return 0, gorm.ErrRecordNotFound
@@ -229,9 +239,9 @@ func ListRouteSwitchRecords(ctx context.Context, status string, start, size int,
 	query := DB.WithContext(ctx).Model(&RouteSwitchRecord{})
 	switch status {
 	case RouteSwitchActive:
-		query = query.Where("status = ? AND expires_at > ?", RouteSwitchActive, now)
+		query = query.Where("status = ? AND (expires_at = 0 OR expires_at > ?)", RouteSwitchActive, now)
 	case RouteSwitchAutoRestored:
-		query = query.Where("status = ? AND expires_at <= ?", RouteSwitchActive, now)
+		query = query.Where("status = ? AND expires_at > 0 AND expires_at <= ?", RouteSwitchActive, now)
 	case RouteSwitchObserved, RouteSwitchManualRestored, RouteSwitchSkipped:
 		query = query.Where("status = ?", status)
 	}
@@ -243,7 +253,7 @@ func ListRouteSwitchRecords(ctx context.Context, status string, start, size int,
 		return nil, 0, err
 	}
 	for i := range records {
-		if records[i].Status == RouteSwitchActive && records[i].ExpiresAt <= now {
+		if records[i].Status == RouteSwitchActive && records[i].ExpiresAt > 0 && records[i].ExpiresAt <= now {
 			records[i].Status = RouteSwitchAutoRestored
 			records[i].RestoredAt = records[i].ExpiresAt
 		}
@@ -255,13 +265,24 @@ func GetActiveRouteSwitchOverride(ctx context.Context, tokenId, slotId int, now 
 	var override RouteSwitchOverride
 	result := DB.WithContext(ctx).Model(&RouteSwitchOverride{}).Select("route_switch_overrides.*").
 		Joins("JOIN tokens ON tokens.id = route_switch_overrides.token_id").
-		Where("route_switch_overrides.token_id = ? AND route_switch_overrides.route_slot_id = ? AND expires_at > ?", tokenId, slotId, now).
+		Where("route_switch_overrides.token_id = ? AND route_switch_overrides.route_slot_id = ? AND (expires_at = ? OR expires_at > ?)", tokenId, slotId, routeSwitchPermanentExpiry, now).
 		Where("(COALESCE(tokens.route_locked, ?) = ? OR tokens.locked_route_slot_id IS NULL OR tokens.locked_route_slot_id <> route_switch_overrides.route_slot_id)", false, false).
 		Limit(1).Find(&override)
 	if result.Error != nil || result.RowsAffected == 0 {
 		return nil, result.Error
 	}
 	return &override, nil
+}
+
+func activeRouteSwitchLocks(db *gorm.DB, tokenIds []int) ([]RouteSwitchOverride, error) {
+	var locks []RouteSwitchOverride
+	err := db.Where("token_id IN ? AND lock_on_switch = ? AND (expires_at = ? OR expires_at > ?)",
+		tokenIds, true, routeSwitchPermanentExpiry, common.GetTimestamp()).Find(&locks).Error
+	return locks, err
+}
+
+func ListActiveRouteSwitchLocks(tokenIds []int) ([]RouteSwitchOverride, error) {
+	return activeRouteSwitchLocks(DB, tokenIds)
 }
 
 // RecordRouteSwitchHit verifies the rule revision and reserves the token/slot
@@ -279,7 +300,7 @@ func RecordRouteSwitchHit(ctx context.Context, rule RouteSwitchRule, record Rout
 		}
 
 		var token Token
-		err = tx.Select("id", "name", "route_locked", "locked_route_slot_id", "locked_route_line_id").
+		err = lockForUpdate(tx).Select("id", "name", "route_locked", "locked_route_slot_id", "locked_route_line_id").
 			Take(&token, "id = ?", record.TokenId).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
@@ -327,6 +348,7 @@ func RecordRouteSwitchHit(ctx context.Context, rule RouteSwitchRule, record Rout
 		if record.Status != RouteSwitchActive {
 			return tx.Create(&record).Error
 		}
+		record.LockOnSwitch = rule.LockOnSwitch
 
 		override := RouteSwitchOverride{TokenId: token.Id, RouteSlotId: rule.RouteSlotId}
 		err = tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "token_id"}, {Name: "route_slot_id"}}, DoNothing: true}).
@@ -334,10 +356,17 @@ func RecordRouteSwitchHit(ctx context.Context, rule RouteSwitchRule, record Rout
 		if err != nil {
 			return err
 		}
-		record.ExpiresAt = now + int64(rule.RestoreMinutes)*60
+		expiresAt := int64(routeSwitchPermanentExpiry)
+		if rule.RestoreMinutes > 0 {
+			record.ExpiresAt = now + int64(rule.RestoreMinutes)*60
+			expiresAt = record.ExpiresAt
+		}
 		reservation := tx.Model(&RouteSwitchOverride{}).
-			Where("token_id = ? AND route_slot_id = ? AND expires_at <= ?", token.Id, rule.RouteSlotId, now).
-			Updates(map[string]any{"expires_at": record.ExpiresAt, "target_line_id": rule.TargetLineId, "channel_id": rule.ChannelId})
+			Where("token_id = ? AND route_slot_id = ? AND expires_at <> ? AND expires_at <= ?", token.Id, rule.RouteSlotId, routeSwitchPermanentExpiry, now).
+			Updates(map[string]any{
+				"expires_at": expiresAt, "target_line_id": rule.TargetLineId, "channel_id": rule.ChannelId,
+				"lock_on_switch": rule.LockOnSwitch,
+			})
 		if reservation.Error != nil || reservation.RowsAffected == 0 {
 			return reservation.Error
 		}
@@ -351,7 +380,7 @@ func RecordRouteSwitchHit(ctx context.Context, rule RouteSwitchRule, record Rout
 
 func RestoreRouteSwitch(ctx context.Context, recordId int, now int64) error {
 	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		result := tx.Model(&RouteSwitchOverride{}).Where("record_id = ? AND expires_at > ?", recordId, now).
+		result := tx.Model(&RouteSwitchOverride{}).Where("record_id = ? AND (expires_at = ? OR expires_at > ?)", recordId, routeSwitchPermanentExpiry, now).
 			Update("expires_at", 0)
 		if result.Error != nil {
 			return result.Error

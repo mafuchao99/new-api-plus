@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -265,4 +267,195 @@ func TestRouteSwitchPreservesBillingOutsideTriggeredSlot(t *testing.T) {
 	require.Len(t, observed, 1)
 	assert.Equal(t, tokens[1].Id, observed[0].TokenId)
 	requireChannel(relayContext(tokens[1].Id), channels[0].Id, lines[0].Id)
+
+	// A manually restored timed override must stay inactive and allow a new hit.
+	override, err = model.GetActiveRouteSwitchOverride(ctx, tokens[0].Id, slot.Id, now)
+	require.NoError(t, err)
+	require.Nil(t, override)
+
+	config.Mode = model.RouteSwitchAuto
+	config.RestoreMinutes = 0
+	body, err := common.Marshal(config)
+	require.NoError(t, err)
+	endpoint := gin.New()
+	endpoint.PUT("/:id", UpdateRouteSwitchRule)
+	rulePath := "/" + strconv.Itoa(ruleId)
+	response := httptest.NewRecorder()
+	endpoint.ServeHTTP(response, httptest.NewRequest(http.MethodPut, rulePath, bytes.NewReader(body)))
+	var result struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, result.Message)
+	savedRule, err := model.GetRouteSwitchRule(ctx, ruleId)
+	require.NoError(t, err)
+	assert.Zero(t, savedRule.RestoreMinutes)
+
+	var omittedDuration map[string]any
+	require.NoError(t, common.Unmarshal(body, &omittedDuration))
+	delete(omittedDuration, "restore_minutes")
+	body, err = common.Marshal(omittedDuration)
+	require.NoError(t, err)
+	response = httptest.NewRecorder()
+	endpoint.ServeHTTP(response, httptest.NewRequest(http.MethodPut, rulePath, bytes.NewReader(body)))
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	assert.False(t, result.Success)
+	assert.Contains(t, result.Message, "RestoreMinutes")
+
+	track(tokens[0].Id, slot.Id, "permanent-one", false)
+	track(tokens[0].Id, slot.Id, "permanent-two", false)
+	requireChannel(relayContext(tokens[0].Id), channels[1].Id, lines[1].Id)
+	requireChannel(relayContext(tokens[1].Id), channels[0].Id, lines[0].Id)
+
+	config.RestoreMinutes = 15
+	_, err = model.SaveRouteSwitchRule(ctx, ruleId, config)
+	require.NoError(t, err)
+	service.InvalidateRouteSwitchRules()
+	track(tokens[0].Id, slot.Id, "timed-one", false)
+	track(tokens[0].Id, slot.Id, "timed-two", false)
+
+	future := now + 2*86400
+	permanent, total, err := model.ListRouteSwitchRecords(ctx, model.RouteSwitchActive, 0, 20, future)
+	require.NoError(t, err)
+	require.Len(t, permanent, 1)
+	assert.EqualValues(t, 1, total)
+	assert.Equal(t, tokens[0].Id, permanent[0].TokenId)
+	assert.Zero(t, permanent[0].ExpiresAt)
+	records, total, err = model.ListRouteSwitchRecords(ctx, model.RouteSwitchAutoRestored, 0, 20, future)
+	require.NoError(t, err)
+	assert.Empty(t, records)
+	assert.Zero(t, total)
+	rules, active, err = model.ListRouteSwitchRules(ctx, future)
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	assert.Equal(t, 1, active)
+	assert.Equal(t, 1, rules[0].ActiveCount)
+	override, err = model.GetActiveRouteSwitchOverride(ctx, tokens[0].Id, slot.Id, future)
+	require.NoError(t, err)
+	require.NotNil(t, override)
+	assert.Equal(t, permanent[0].Id, override.RecordId)
+	assert.Equal(t, lines[1].Id, override.TargetLineId)
+
+	require.NoError(t, model.RestoreRouteSwitch(ctx, permanent[0].Id, future))
+	requireChannel(relayContext(tokens[0].Id), channels[0].Id, lines[0].Id)
+	require.NoError(t, model.DB.Where("token_id = ?", tokens[0].Id).Delete(&model.ApiKeyRouteOverride{}).Error)
+
+	config.ChannelId = 0
+	config.SourceLineId = lines[0].Id
+	config.RestoreMinutes = 0
+	config.LockOnSwitch = true
+	require.NoError(t, service.ValidateRouteSwitchRule(ctx, &config))
+	_, err = model.SaveRouteSwitchRule(ctx, ruleId, config)
+	require.NoError(t, err)
+	service.InvalidateRouteSwitchRules()
+
+	attempt := service.RouteSwitchAttempt{
+		TokenId: tokens[0].Id, ChannelId: channels[0].Id, ChannelName: channels[0].Name,
+		RouteSlotId: slot.Id, RouteLineId: lines[1].Id, RouteLine: lines[1].Name,
+		RequestId: "shared-channel-wrong-line", ModelName: "gpt-5", RequestPath: path,
+	}
+	beforeLock := relayContext(tokens[0].Id)
+	requireChannel(beforeLock, channels[0].Id, lines[0].Id)
+	require.NoError(t, service.TrackRouteSwitchAttempt(ctx, attempt))
+	attempt.RouteLineId, attempt.RouteLine = lines[0].Id, lines[0].Name
+	attempt.RequestId = "line-first-channel"
+	require.NoError(t, service.TrackRouteSwitchAttempt(ctx, attempt))
+	requireChannel(relayContext(tokens[0].Id), channels[0].Id, lines[0].Id)
+	attempt.ChannelId, attempt.ChannelName = channels[1].Id, channels[1].Name
+	require.NoError(t, service.TrackRouteSwitchAttempt(ctx, attempt))
+	requireChannel(relayContext(tokens[0].Id), channels[0].Id, lines[0].Id)
+	attempt.RequestId = "line-second-channel"
+	require.NoError(t, service.TrackRouteSwitchAttempt(ctx, attempt))
+	requireChannel(beforeLock, channels[0].Id, lines[0].Id)
+
+	lockedContext := relayContext(tokens[0].Id)
+	requireChannel(lockedContext, channels[0].Id, lines[1].Id)
+	requireChannel(relayContext(tokens[1].Id), channels[0].Id, lines[0].Id)
+	lockedInfo := prepareCharge(lockedContext, "gpt-5", 300_000)
+	assert.Equal(t, lines[1].Id, lockedInfo.PriceData.RouteLineId)
+	settleCharge(lockedContext, lockedInfo, 300_000, 1_000_000)
+	_, selection, matched, err := service.GetRouteLineSatisfiedChannel(&service.RetryParam{
+		Ctx: relayContext(tokens[0].Id), ModelName: "gpt-other", RequestPath: path,
+	})
+	require.NoError(t, err)
+	require.True(t, matched)
+	require.NotNil(t, selection)
+	assert.Equal(t, lines[2].Id, selection.Line.Id)
+
+	editedToken, err := model.GetTokenByIds(tokens[0].Id, user.Id)
+	require.NoError(t, err)
+	require.NoError(t, enrichTokensWithRouteStrategies([]*model.Token{editedToken}))
+	require.Len(t, editedToken.EffectiveRouteLines, 2)
+	assert.True(t, editedToken.EffectiveRouteLines[0].IsLocked)
+	require.NotNil(t, editedToken.EffectiveRouteLines[0].RouteLine)
+	assert.Equal(t, lines[1].Id, editedToken.EffectiveRouteLines[0].RouteLine.Id)
+	assert.False(t, editedToken.EffectiveRouteLines[1].IsLocked)
+
+	alternate := model.RouteLine{Name: "Alternate", Code: "alternate-switch-test", Enabled: true, Visible: true, SlotId: &slot.Id}
+	require.NoError(t, model.DB.Create(&alternate).Error)
+	tokenEndpoint := gin.New()
+	tokenEndpoint.PUT("/", func(c *gin.Context) {
+		c.Set("id", user.Id)
+		UpdateToken(c)
+	})
+	body, err = common.Marshal(tokenSaveRequest{
+		Id: editedToken.Id, Name: editedToken.Name, RemainQuota: editedToken.RemainQuota,
+		RouteOverrides: []tokenRouteOverrideRequest{{RouteSlotId: slot.Id, RouteLineId: alternate.Id}},
+	})
+	require.NoError(t, err)
+	response = httptest.NewRecorder()
+	tokenEndpoint.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(body)))
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	assert.False(t, result.Success)
+	assert.Contains(t, result.Message, "锁定")
+
+	require.NoError(t, editedToken.UpdateWithRouteOverrides([]model.ApiKeyRouteOverrideInput{
+		{RouteSlotId: otherSlot.Id, RouteLineId: lines[2].Id},
+	}))
+	preferences, err = model.ListTokenRouteOverridesByTokenIds([]int{tokens[0].Id})
+	require.NoError(t, err)
+	require.Len(t, preferences, 1)
+	assert.Equal(t, lines[2].Id, preferences[0].RouteLineId)
+
+	require.NoError(t, model.DB.Model(&channels[0]).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	requireChannel(relayContext(tokens[0].Id), channels[1].Id, lines[1].Id)
+	require.NoError(t, model.DB.Model(&lines[0]).Update("enabled", false).Error)
+	requireChannel(relayContext(tokens[0].Id), channels[1].Id, lines[1].Id)
+	_, _, matched, err = service.GetRouteLineSatisfiedChannel(&service.RetryParam{
+		Ctx: relayContext(tokens[1].Id), ModelName: "gpt-5", RequestPath: path,
+	})
+	require.NoError(t, err)
+	assert.False(t, matched)
+
+	require.NoError(t, model.DB.Model(&lines[1]).Update("enabled", false).Error)
+	_, _, matched, err = service.GetRouteLineSatisfiedChannel(&service.RetryParam{
+		Ctx: relayContext(tokens[0].Id), ModelName: "gpt-5", RequestPath: path,
+	})
+	require.ErrorContains(t, err, "锁定")
+	assert.True(t, matched)
+	require.NoError(t, model.DB.Model(&channels[0]).Update("status", common.ChannelStatusEnabled).Error)
+	require.NoError(t, model.DB.Model(&lines[0]).Update("enabled", true).Error)
+	require.NoError(t, model.DB.Model(&lines[1]).Update("enabled", true).Error)
+
+	lockedRecords, _, err := model.ListRouteSwitchRecords(ctx, model.RouteSwitchActive, 0, 20, future)
+	require.NoError(t, err)
+	require.Len(t, lockedRecords, 1)
+	assert.True(t, lockedRecords[0].LockOnSwitch)
+	require.NoError(t, model.RestoreRouteSwitch(ctx, lockedRecords[0].Id, future))
+	requireChannel(relayContext(tokens[0].Id), channels[0].Id, lines[0].Id)
+	require.NoError(t, editedToken.UpdateWithRouteOverrides([]model.ApiKeyRouteOverrideInput{
+		{RouteSlotId: slot.Id, RouteLineId: alternate.Id},
+	}))
+
+	config.RestoreMinutes = 1
+	_, err = model.SaveRouteSwitchRule(ctx, ruleId, config)
+	require.NoError(t, err)
+	timedRule, err := model.GetRouteSwitchRule(ctx, ruleId)
+	require.NoError(t, err)
+	require.NoError(t, model.RecordRouteSwitchHit(ctx, timedRule, model.RouteSwitchRecord{
+		RuleId: ruleId, TokenId: tokens[0].Id, Status: model.RouteSwitchActive,
+	}, now-120))
+	require.NoError(t, editedToken.UpdateWithRouteOverrides(nil))
+	requireChannel(relayContext(tokens[0].Id), channels[0].Id, lines[0].Id)
 }

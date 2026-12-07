@@ -36,12 +36,19 @@ func routeSwitchPathId(c *gin.Context) (int, bool) {
 	return id, true
 }
 
+type routeSwitchRuleInput struct {
+	model.RouteSwitchRuleConfig
+	RestoreMinutes *int `json:"restore_minutes" binding:"required"`
+}
+
 func saveRouteSwitchRule(c *gin.Context, id int) {
-	var config model.RouteSwitchRuleConfig
-	if err := c.ShouldBindJSON(&config); err != nil {
+	var input routeSwitchRuleInput
+	if err := c.ShouldBindJSON(&input); err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	config := input.RouteSwitchRuleConfig
+	config.RestoreMinutes = *input.RestoreMinutes
 	if err := service.ValidateRouteSwitchRule(c.Request.Context(), &config); err != nil {
 		common.ApiError(c, err)
 		return
@@ -142,10 +149,10 @@ func RestoreRouteSwitchRecord(c *gin.Context) {
 
 func SimulateRouteSwitchRule(c *gin.Context) {
 	var input struct {
-		RuleId      int                          `json:"rule_id"`
-		Rule        *model.RouteSwitchRuleConfig `json:"rule"`
-		Count       int                          `json:"count"`
-		RequestType string                       `json:"request_type"`
+		RuleId      int                   `json:"rule_id"`
+		Rule        *routeSwitchRuleInput `json:"rule"`
+		Count       int                   `json:"count"`
+		RequestType string                `json:"request_type"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		common.ApiError(c, err)
@@ -158,7 +165,8 @@ func SimulateRouteSwitchRule(c *gin.Context) {
 	}
 	var config model.RouteSwitchRuleConfig
 	if input.Rule != nil {
-		config = *input.Rule
+		config = input.Rule.RouteSwitchRuleConfig
+		config.RestoreMinutes = *input.Rule.RestoreMinutes
 		if err := service.ValidateRouteSwitchRule(c.Request.Context(), &config); err != nil {
 			common.ApiError(c, err)
 			return

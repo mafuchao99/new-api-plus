@@ -67,6 +67,7 @@ import type {
   RouteSwitchSimulateResult,
   RouteSwitchSlotOption,
 } from '../types'
+import { SourceLineSelect } from './source-line-select'
 import {
   BackendSimulateVerdict,
   ThresholdCountControl,
@@ -130,13 +131,13 @@ export function SimulatePanel(props: SimulatePanelProps) {
   useEffect(() => {
     if (!props.options) return
     setDraft((prev) => {
-      if (prev.channel_id > 0 && prev.route_slot_id > 0) return prev
+      if (prev.route_slot_id > 0) return prev
       const defaults = createDefaultRuleFormValues(props.options)
       return {
         ...prev,
-        channel_id: prev.channel_id || defaults.channel_id,
-        route_slot_id: prev.route_slot_id || defaults.route_slot_id,
-        target_line_id: prev.target_line_id || defaults.target_line_id,
+        source_line_id: defaults.source_line_id,
+        route_slot_id: defaults.route_slot_id,
+        target_line_id: defaults.target_line_id,
       }
     })
   }, [props.options])
@@ -155,6 +156,10 @@ export function SimulatePanel(props: SimulatePanelProps) {
     [allLines, draft.route_slot_id]
   )
 
+  const draftTargets = draftLines.filter(
+    (line) => line.id !== draft.source_line_id
+  )
+
   const effectiveSource: SimulateSourceMode =
     sourceMode === 'saved' && selectedRule ? 'saved' : 'draft'
 
@@ -162,7 +167,11 @@ export function SimulatePanel(props: SimulatePanelProps) {
     if (effectiveSource === 'saved' && selectedRule) {
       return {
         name: selectedRule.name,
-        channelName: selectedRule.channel_name || `#${selectedRule.channel_id}`,
+        sourceName:
+          selectedRule.source_line_id > 0
+            ? selectedRule.source_line_name || `#${selectedRule.source_line_id}`
+            : selectedRule.channel_name || `#${selectedRule.channel_id}`,
+        lockOnSwitch: selectedRule.lock_on_switch,
         slotName: selectedRule.slot_name || `#${selectedRule.route_slot_id}`,
         targetLineName:
           selectedRule.target_line_name || `#${selectedRule.target_line_id}`,
@@ -174,9 +183,12 @@ export function SimulatePanel(props: SimulatePanelProps) {
         enabled: selectedRule.enabled,
       }
     }
-    const channelName =
-      channels.find((c) => c.id === draft.channel_id)?.name ??
-      (draft.channel_id > 0 ? `#${draft.channel_id}` : t('Not selected'))
+    const sourceName =
+      draft.channel_id > 0
+        ? channels.find((c) => c.id === draft.channel_id)?.name ||
+          `#${draft.channel_id}`
+        : draftLines.find((line) => line.id === draft.source_line_id)?.name ||
+          t('Not selected')
     const slotName =
       slots.find((s) => s.id === draft.route_slot_id)?.name ??
       (draft.route_slot_id > 0 ? `#${draft.route_slot_id}` : t('Not selected'))
@@ -187,7 +199,8 @@ export function SimulatePanel(props: SimulatePanelProps) {
         : t('Not selected'))
     return {
       name: draft.name || t('Draft rule'),
-      channelName,
+      sourceName,
+      lockOnSwitch: draft.lock_on_switch,
       slotName,
       targetLineName,
       requestType: draft.request_type,
@@ -255,9 +268,10 @@ export function SimulatePanel(props: SimulatePanelProps) {
   const canRunBackend =
     effectiveSource === 'saved'
       ? selectedRule !== null
-      : draft.channel_id > 0 &&
+      : (draft.source_line_id > 0 || draft.channel_id > 0) &&
         draft.route_slot_id > 0 &&
-        draft.target_line_id > 0
+        draft.target_line_id > 0 &&
+        draft.source_line_id !== draft.target_line_id
 
   let previewBadgeClass = 'border-border bg-muted text-muted-foreground'
   let previewBadgeLabel = t('Preview: No match')
@@ -276,13 +290,16 @@ export function SimulatePanel(props: SimulatePanelProps) {
   if (previewMatched && activeConfig.mode === 'auto') {
     afterLabel = t('Routing after auto-switch (override)')
     afterLine = activeConfig.targetLineName
-    afterSub = t(
-      'Applies only to "{{slot}}" · Auto-restores after {{minutes}} min or manually anytime',
-      {
-        slot: activeConfig.slotName,
-        minutes: activeConfig.restoreMinutes,
-      }
-    )
+    afterSub =
+      activeConfig.restoreMinutes === 0
+        ? t('No automatic restore')
+        : t(
+            'Applies only to "{{slot}}" · Auto-restores after {{minutes}} min or manually anytime',
+            {
+              slot: activeConfig.slotName,
+              minutes: activeConfig.restoreMinutes,
+            }
+          )
   } else if (previewMatched && activeConfig.mode === 'observe') {
     afterLabel = t('Routing after match (observe mode)')
     afterLine = t('Original manual route (kept)')
@@ -430,41 +447,7 @@ export function SimulatePanel(props: SimulatePanelProps) {
       ) : (
         <div className='bg-card grid grid-cols-1 gap-3 rounded-xl border p-3.5 md:grid-cols-3'>
           <Field>
-            <FieldLabel htmlFor='sim-draft-channel'>
-              {t('Source channel')}
-            </FieldLabel>
-            <Select
-              value={draft.channel_id > 0 ? String(draft.channel_id) : undefined}
-              onValueChange={(value) => {
-                if (!value) return
-                setDraft((prev) => ({ ...prev, channel_id: Number(value) }))
-                clearResult()
-              }}
-            >
-              <SelectTrigger id='sim-draft-channel' className='w-full'>
-                <span
-                  data-slot='select-value'
-                  className='flex flex-1 truncate text-left'
-                >
-                  {activeConfig.channelName}
-                </span>
-              </SelectTrigger>
-              <SelectContent alignItemWithTrigger={false}>
-                <SelectGroup>
-                  {channels.map((channel) => (
-                    <SelectItem key={channel.id} value={String(channel.id)}>
-                      {channel.name}
-                    </SelectItem>
-                  ))}
-                </SelectGroup>
-              </SelectContent>
-            </Select>
-          </Field>
-
-          <Field>
-            <FieldLabel htmlFor='sim-draft-slot'>
-              {t('Target route slot')}
-            </FieldLabel>
+            <FieldLabel htmlFor='sim-draft-slot'>{t('Route slot')}</FieldLabel>
             <Select
               value={
                 draft.route_slot_id > 0
@@ -478,7 +461,9 @@ export function SimulatePanel(props: SimulatePanelProps) {
                 setDraft((prev) => ({
                   ...prev,
                   route_slot_id: nextSlotId,
-                  target_line_id: nextLines[0]?.id ?? 0,
+                  channel_id: 0,
+                  source_line_id: nextLines[0]?.id ?? 0,
+                  target_line_id: nextLines[1]?.id ?? 0,
                 }))
                 clearResult()
               }}
@@ -504,6 +489,35 @@ export function SimulatePanel(props: SimulatePanelProps) {
           </Field>
 
           <Field>
+            <FieldLabel htmlFor='sim-draft-source-line'>
+              {t('Source route line')}
+            </FieldLabel>
+            <SourceLineSelect
+              id='sim-draft-source-line'
+              lines={draftLines}
+              sourceLineId={draft.source_line_id}
+              legacySelected={draft.channel_id > 0}
+              legacyChannel={
+                draft.channel_id > 0
+                  ? { id: draft.channel_id, name: activeConfig.sourceName }
+                  : undefined
+              }
+              onChange={(lineId, channelId) => {
+                setDraft((prev) => ({
+                  ...prev,
+                  channel_id: channelId,
+                  source_line_id: lineId,
+                  target_line_id:
+                    lineId === prev.target_line_id
+                      ? (draftLines.find((line) => line.id !== lineId)?.id ?? 0)
+                      : prev.target_line_id,
+                }))
+                clearResult()
+              }}
+            />
+          </Field>
+
+          <Field>
             <FieldLabel htmlFor='sim-draft-line'>
               {t('Target route line')}
             </FieldLabel>
@@ -513,7 +527,7 @@ export function SimulatePanel(props: SimulatePanelProps) {
                   ? String(draft.target_line_id)
                   : undefined
               }
-              disabled={draftLines.length === 0}
+              disabled={draftTargets.length === 0}
               onValueChange={(value) => {
                 if (!value) return
                 setDraft((prev) => ({ ...prev, target_line_id: Number(value) }))
@@ -525,14 +539,14 @@ export function SimulatePanel(props: SimulatePanelProps) {
                   data-slot='select-value'
                   className='flex flex-1 truncate text-left'
                 >
-                  {draftLines.length === 0
-                    ? t('No route lines in this slot')
+                  {draftTargets.length === 0
+                    ? t('No alternative route lines in this slot')
                     : activeConfig.targetLineName}
                 </span>
               </SelectTrigger>
               <SelectContent alignItemWithTrigger={false}>
                 <SelectGroup>
-                  {draftLines.map((line) => (
+                  {draftTargets.map((line) => (
                     <SelectItem key={line.id} value={String(line.id)}>
                       {line.name}
                     </SelectItem>
@@ -697,6 +711,18 @@ export function SimulatePanel(props: SimulatePanelProps) {
               />
               <span>{t('Simulate as enabled')}</span>
             </label>
+            {draft.mode === 'auto' && (
+              <label className='flex items-center gap-2 text-sm'>
+                <Switch
+                  checked={draft.lock_on_switch}
+                  onCheckedChange={(checked) => {
+                    setDraft((prev) => ({ ...prev, lock_on_switch: checked }))
+                    clearResult()
+                  }}
+                />
+                <span>{t('Lock route after switching')}</span>
+              </label>
+            )}
           </div>
         </div>
       )}
@@ -705,13 +731,10 @@ export function SimulatePanel(props: SimulatePanelProps) {
       <div className='bg-muted/40 flex flex-col gap-3 rounded-xl border p-4'>
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <span className='text-foreground text-xs font-semibold'>
-            {t(
-              'Per-token request count on "{{channel}}" in past {{seconds}}s',
-              {
-                channel: activeConfig.channelName,
-                seconds: activeConfig.windowSeconds,
-              }
-            )}
+            {t('Per-token request count on "{{source}}" in past {{seconds}}s', {
+              source: activeConfig.sourceName,
+              seconds: activeConfig.windowSeconds,
+            })}
           </span>
           <span className='text-muted-foreground text-xs tabular-nums'>
             {t('Condition: {{requestType}} ≥ {{threshold}} reqs', {
@@ -821,7 +844,7 @@ export function SimulatePanel(props: SimulatePanelProps) {
             </div>
             <div className='text-muted-foreground mt-0.5 text-xs'>
               {t(
-                'Always preserved; automatically or manually restorable at any time'
+                'Administrators can restore the original route from Switch records.'
               )}
             </div>
           </div>
@@ -842,6 +865,15 @@ export function SimulatePanel(props: SimulatePanelProps) {
             </div>
             <div className='text-muted-foreground mt-0.5 text-xs'>
               {afterSub}
+              {previewMatched &&
+                activeConfig.mode === 'auto' &&
+                activeConfig.lockOnSwitch && (
+                  <p>
+                    {t(
+                      'Users cannot change this slot until the original route is restored.'
+                    )}
+                  </p>
+                )}
             </div>
           </div>
         </div>

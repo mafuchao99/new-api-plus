@@ -153,14 +153,20 @@ export function BackendSimulateVerdict(props: BackendSimulateVerdictProps) {
     badgeClass = 'border-success/30 bg-success/15 text-success'
     badgeLabel = t('Would switch')
     titleText = t('Simulation result: Match · Would switch route')
-    detailText = t(
-      'New requests on "{{slot}}" would switch to "{{line}}" and auto-restore after {{minutes}} min. No production records were written and no tokens were changed.',
-      {
-        slot: props.slotName,
-        line: props.targetLineName,
-        minutes: props.restoreMinutes,
-      }
-    )
+    detailText =
+      props.restoreMinutes === 0
+        ? t(
+            'New requests on "{{slot}}" would use "{{line}}" until an administrator restores the original route.',
+            { slot: props.slotName, line: props.targetLineName }
+          )
+        : t(
+            'New requests on "{{slot}}" would switch to "{{line}}" and auto-restore after {{minutes}} min. No production records were written and no tokens were changed.',
+            {
+              slot: props.slotName,
+              line: props.targetLineName,
+              minutes: props.restoreMinutes,
+            }
+          )
   } else if (props.result.outcome === 'observed') {
     containerClass = 'border-warning/40 bg-warning/10'
     badgeClass = 'border-warning/30 bg-warning/15 text-warning'

@@ -47,6 +47,7 @@ import {
   SelectItem,
   SelectTrigger,
 } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { cn } from '@/lib/utils'
 
@@ -54,6 +55,7 @@ import { simulateRouteSwitchRule } from '../api'
 import {
   MODE_OPTIONS,
   REQUEST_TYPE_OPTIONS,
+  RESTORE_MINUTES_DEFAULT,
   RESTORE_MINUTES_MAX,
   RESTORE_MINUTES_MIN,
   RESTORE_PRESET_MINUTES,
@@ -84,6 +86,7 @@ import type {
   RouteSwitchSimulateResult,
   RouteSwitchSlotOption,
 } from '../types'
+import { SourceLineSelect } from './source-line-select'
 import {
   BackendSimulateVerdict,
   ThresholdCountControl,
@@ -119,6 +122,7 @@ export function RuleEditor(props: RuleEditorProps) {
 
   const watched = useWatch({ control: form.control })
   const selectedChannelId = watched.channel_id ?? 0
+  const selectedSourceLineId = watched.source_line_id ?? 0
   const selectedSlotId = watched.route_slot_id ?? 0
   const selectedLineId = watched.target_line_id ?? 0
   const selectedRequestType = watched.request_type ?? 'non_stream'
@@ -134,8 +138,9 @@ export function RuleEditor(props: RuleEditorProps) {
     WINDOW_SECONDS_MIN,
     WINDOW_SECONDS_MAX
   )
+  const restoreMinutes = watched.restore_minutes ?? RESTORE_MINUTES_DEFAULT
   const safeRestoreMin = clampNumber(
-    Number(watched.restore_minutes ?? 15),
+    Number.isFinite(restoreMinutes) ? restoreMinutes : RESTORE_MINUTES_DEFAULT,
     RESTORE_MINUTES_MIN,
     RESTORE_MINUTES_MAX
   )
@@ -159,20 +164,11 @@ export function RuleEditor(props: RuleEditorProps) {
   // Hydrate initial defaults when options finish loading in create mode
   useEffect(() => {
     if (isEditing || !props.options) return
-    const currentChannel = form.getValues('channel_id')
-    const currentSlot = form.getValues('route_slot_id')
-    const currentLine = form.getValues('target_line_id')
-    if (currentChannel === 0 && props.options.channels[0]) {
-      form.setValue('channel_id', props.options.channels[0].id)
-    }
-    if (currentSlot === 0 && props.options.slots[0]) {
-      const nextSlotId = props.options.slots[0].id
-      form.setValue('route_slot_id', nextSlotId)
-      const slotLines = getLinesForSlot(props.options.lines, nextSlotId)
-      if (currentLine === 0 && slotLines[0]) {
-        form.setValue('target_line_id', slotLines[0].id)
-      }
-    }
+    if (form.getValues('route_slot_id') > 0) return
+    const defaults = createDefaultRuleFormValues(props.options)
+    form.setValue('route_slot_id', defaults.route_slot_id)
+    form.setValue('source_line_id', defaults.source_line_id)
+    form.setValue('target_line_id', defaults.target_line_id)
   }, [form, isEditing, props.options])
 
   // Close on Escape key
@@ -190,11 +186,20 @@ export function RuleEditor(props: RuleEditorProps) {
   const clampedPreviewCount = clampNumber(previewCount, 0, maxRange)
   const missCount = Math.max(0, safeThreshold - 1)
 
-  const selectedChannelName =
-    channels.find((channel) => channel.id === selectedChannelId)?.name ??
-    (props.editingRule && props.editingRule.channel_id === selectedChannelId
-      ? props.editingRule.channel_name
-      : '')
+  const legacyChannelId = props.editingRule?.channel_id ?? 0
+  const legacyChannel =
+    legacyChannelId > 0
+      ? {
+          id: legacyChannelId,
+          name:
+            channels.find((channel) => channel.id === legacyChannelId)?.name ||
+            props.editingRule?.channel_name ||
+            `#${legacyChannelId}`,
+        }
+      : undefined
+  const targetLines = matchingLines.filter(
+    (line) => line.id !== selectedSourceLineId
+  )
   const selectedSlotName =
     slots.find((slot) => slot.id === selectedSlotId)?.name ??
     (props.editingRule && props.editingRule.route_slot_id === selectedSlotId
@@ -226,8 +231,13 @@ export function RuleEditor(props: RuleEditorProps) {
     const nextSlotId = Number(nextSlotValue)
     form.setValue('route_slot_id', nextSlotId, { shouldValidate: true })
     const nextLines = getLinesForSlot(allLines, nextSlotId)
-    const nextLineId = nextLines[0]?.id ?? 0
-    form.setValue('target_line_id', nextLineId, { shouldValidate: true })
+    const sourceId = selectedChannelId > 0 ? 0 : (nextLines[0]?.id ?? 0)
+    form.setValue('source_line_id', sourceId, { shouldValidate: true })
+    form.setValue(
+      'target_line_id',
+      nextLines.find((line) => line.id !== sourceId)?.id ?? 0,
+      { shouldValidate: true }
+    )
     clearSimResult()
   }
 
@@ -236,6 +246,7 @@ export function RuleEditor(props: RuleEditorProps) {
     const payload: RouteSwitchRuleInput = {
       name: current.name.trim() || t('Draft rule'),
       channel_id: current.channel_id,
+      source_line_id: current.source_line_id,
       request_type: current.request_type,
       window_seconds: safeWindowSec,
       threshold: safeThreshold,
@@ -243,6 +254,7 @@ export function RuleEditor(props: RuleEditorProps) {
       target_line_id: current.target_line_id,
       mode: current.mode,
       restore_minutes: safeRestoreMin,
+      lock_on_switch: current.mode === 'auto' && current.lock_on_switch,
       enabled: current.enabled,
     }
     draftSimulateMutation.mutate({
@@ -299,14 +311,18 @@ export function RuleEditor(props: RuleEditorProps) {
     previewTitle = t('{{count}} reqs → Match & auto-switch route slot', {
       count: clampedPreviewCount,
     })
-    previewSub = t(
-      'New requests on "{{slot}}" switch to "{{line}}", auto-restoring after {{minutes}} min (or manually anytime).',
-      {
-        slot: selectedSlotName || t('target route slot'),
-        line: selectedLineName || t('target route line'),
-        minutes: safeRestoreMin,
-      }
-    )
+    const slot = selectedSlotName || t('target route slot')
+    const line = selectedLineName || t('target route line')
+    previewSub =
+      safeRestoreMin === 0
+        ? t(
+            'New requests on "{{slot}}" would use "{{line}}" until an administrator restores the original route.',
+            { slot, line }
+          )
+        : t(
+            'New requests on "{{slot}}" switch to "{{line}}", auto-restoring after {{minutes}} min (or manually anytime).',
+            { slot, line, minutes: safeRestoreMin }
+          )
   } else if (countMatches) {
     previewVerdictClass = 'border-warning/40 bg-warning/10'
     previewBadgeClass = 'border-warning/30 bg-warning/15 text-warning'
@@ -362,7 +378,7 @@ export function RuleEditor(props: RuleEditorProps) {
               id='rsr-name'
               maxLength={64}
               placeholder={t(
-                'e.g., Primary channel non-streaming burst offload'
+                'e.g., Move non-streaming requests off the primary line'
               )}
               aria-invalid={Boolean(form.formState.errors.name)}
               {...form.register('name', { onChange: clearSimResult })}
@@ -372,18 +388,124 @@ export function RuleEditor(props: RuleEditorProps) {
             )}
           </Field>
 
-          {/* Source channel */}
-          <Field data-invalid={Boolean(form.formState.errors.channel_id)}>
-            <FieldLabel htmlFor='rsr-channel'>
-              {t('Source channel (trigger condition)')}
-            </FieldLabel>
+          {/* Target Route Slot (Level 1) */}
+          <Field
+            className='md:col-span-2'
+            data-invalid={Boolean(form.formState.errors.route_slot_id)}
+          >
+            <FieldLabel htmlFor='rsr-slot'>{t('Route slot')}</FieldLabel>
             <Controller
               control={form.control}
-              name='channel_id'
+              name='route_slot_id'
               render={({ field }) => (
                 <Select
                   value={field.value > 0 ? String(field.value) : undefined}
-                  disabled={props.optionsLoading || channels.length === 0}
+                  disabled={props.optionsLoading || slots.length === 0}
+                  onValueChange={handleSlotChange}
+                >
+                  <SelectTrigger
+                    id='rsr-slot'
+                    className='w-full'
+                    aria-invalid={Boolean(form.formState.errors.route_slot_id)}
+                  >
+                    <span
+                      data-slot='select-value'
+                      className={cn(
+                        'flex flex-1 truncate text-left',
+                        !selectedSlotName && 'text-muted-foreground'
+                      )}
+                    >
+                      {selectedSlotName ||
+                        (props.optionsLoading
+                          ? t('Loading options...')
+                          : t('Select route slot'))}
+                    </span>
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      {slots.map((slot) => (
+                        <SelectItem key={slot.id} value={String(slot.id)}>
+                          {slot.name}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              )}
+            />
+            <FieldDescription>
+              {t('Source and target lines must belong to this slot.')}
+            </FieldDescription>
+            {form.formState.errors.route_slot_id?.message && (
+              <FieldError>
+                {t(form.formState.errors.route_slot_id.message)}
+              </FieldError>
+            )}
+          </Field>
+
+          <Field data-invalid={Boolean(form.formState.errors.source_line_id)}>
+            <FieldLabel htmlFor='rsr-source-line'>
+              {t('Source route line')}
+            </FieldLabel>
+            <SourceLineSelect
+              id='rsr-source-line'
+              lines={matchingLines}
+              sourceLineId={selectedSourceLineId}
+              sourceLineName={
+                props.editingRule?.source_line_id === selectedSourceLineId
+                  ? props.editingRule.source_line_name
+                  : undefined
+              }
+              legacyChannel={legacyChannel}
+              legacySelected={selectedChannelId > 0}
+              invalid={Boolean(form.formState.errors.source_line_id)}
+              onChange={(lineId, channelId) => {
+                form.setValue('channel_id', channelId)
+                form.setValue('source_line_id', lineId, {
+                  shouldValidate: true,
+                })
+                if (lineId === selectedLineId) {
+                  const targetId =
+                    matchingLines.find((line) => line.id !== lineId)?.id ?? 0
+                  form.setValue('target_line_id', targetId, {
+                    shouldValidate: true,
+                  })
+                }
+                clearSimResult()
+              }}
+            />
+            <FieldDescription>
+              {selectedChannelId > 0
+                ? t(
+                    'Counts each token separately when this slot uses the source channel.'
+                  )
+                : t(
+                    'Counts requests per token across all channels on the source line.'
+                  )}
+            </FieldDescription>
+            {form.formState.errors.source_line_id?.message && (
+              <FieldError>
+                {t(form.formState.errors.source_line_id.message)}
+              </FieldError>
+            )}
+          </Field>
+
+          {/* Target Route Line (Level 2 cascaded by slot_id) */}
+          <Field data-invalid={Boolean(form.formState.errors.target_line_id)}>
+            <FieldLabel htmlFor='rsr-target-line'>
+              {t('Target route line')}
+            </FieldLabel>
+            <Controller
+              control={form.control}
+              name='target_line_id'
+              render={({ field }) => (
+                <Select
+                  value={field.value > 0 ? String(field.value) : undefined}
+                  disabled={
+                    props.optionsLoading ||
+                    selectedSlotId <= 0 ||
+                    targetLines.length === 0
+                  }
                   onValueChange={(value) => {
                     if (!value) return
                     field.onChange(Number(value))
@@ -391,34 +513,28 @@ export function RuleEditor(props: RuleEditorProps) {
                   }}
                 >
                   <SelectTrigger
-                    id='rsr-channel'
+                    id='rsr-target-line'
                     className='w-full'
-                    aria-invalid={Boolean(form.formState.errors.channel_id)}
+                    aria-invalid={Boolean(form.formState.errors.target_line_id)}
                   >
                     <span
                       data-slot='select-value'
                       className={cn(
                         'flex flex-1 truncate text-left',
-                        !selectedChannelName && 'text-muted-foreground'
+                        !selectedLineName && 'text-muted-foreground'
                       )}
                     >
-                      {selectedChannelName ||
-                        (props.optionsLoading
-                          ? t('Loading options...')
-                          : t('Select source channel'))}
+                      {selectedLineName ||
+                        (selectedSlotId > 0 && targetLines.length === 0
+                          ? t('No alternative route lines in this slot')
+                          : t('Select route line'))}
                     </span>
                   </SelectTrigger>
                   <SelectContent alignItemWithTrigger={false}>
                     <SelectGroup>
-                      {channels.map((channel) => (
-                        <SelectItem
-                          key={channel.id}
-                          value={String(channel.id)}
-                        >
-                          <span className='truncate'>{channel.name}</span>
-                          <span className='text-muted-foreground ml-auto font-mono text-xs'>
-                            #{channel.id}
-                          </span>
+                      {targetLines.map((line) => (
+                        <SelectItem key={line.id} value={String(line.id)}>
+                          {line.name}
                         </SelectItem>
                       ))}
                     </SelectGroup>
@@ -428,12 +544,12 @@ export function RuleEditor(props: RuleEditorProps) {
             />
             <FieldDescription>
               {t(
-                'Counts each token separately when this slot uses the source channel.'
+                'After switching, new requests use the target line and its pricing.'
               )}
             </FieldDescription>
-            {form.formState.errors.channel_id?.message && (
+            {form.formState.errors.target_line_id?.message && (
               <FieldError>
-                {t(form.formState.errors.channel_id.message)}
+                {t(form.formState.errors.target_line_id.message)}
               </FieldError>
             )}
           </Field>
@@ -559,124 +675,6 @@ export function RuleEditor(props: RuleEditorProps) {
             )}
           </Field>
 
-          {/* Target Route Slot (Level 1) */}
-          <Field data-invalid={Boolean(form.formState.errors.route_slot_id)}>
-            <FieldLabel htmlFor='rsr-slot'>
-              {t('Target route slot (override scope)')}
-            </FieldLabel>
-            <Controller
-              control={form.control}
-              name='route_slot_id'
-              render={({ field }) => (
-                <Select
-                  value={field.value > 0 ? String(field.value) : undefined}
-                  disabled={props.optionsLoading || slots.length === 0}
-                  onValueChange={handleSlotChange}
-                >
-                  <SelectTrigger
-                    id='rsr-slot'
-                    className='w-full'
-                    aria-invalid={Boolean(form.formState.errors.route_slot_id)}
-                  >
-                    <span
-                      data-slot='select-value'
-                      className={cn(
-                        'flex flex-1 truncate text-left',
-                        !selectedSlotName && 'text-muted-foreground'
-                      )}
-                    >
-                      {selectedSlotName ||
-                        (props.optionsLoading
-                          ? t('Loading options...')
-                          : t('Select route slot'))}
-                    </span>
-                  </SelectTrigger>
-                  <SelectContent alignItemWithTrigger={false}>
-                    <SelectGroup>
-                      {slots.map((slot) => (
-                        <SelectItem key={slot.id} value={String(slot.id)}>
-                          {slot.name}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-              )}
-            />
-            <FieldDescription>
-              {t('Auto-override applies only to this route slot; other slots stay unchanged')}
-            </FieldDescription>
-            {form.formState.errors.route_slot_id?.message && (
-              <FieldError>
-                {t(form.formState.errors.route_slot_id.message)}
-              </FieldError>
-            )}
-          </Field>
-
-          {/* Target Route Line (Level 2 cascaded by slot_id) */}
-          <Field data-invalid={Boolean(form.formState.errors.target_line_id)}>
-            <FieldLabel htmlFor='rsr-target-line'>
-              {t('Target route line')}
-            </FieldLabel>
-            <Controller
-              control={form.control}
-              name='target_line_id'
-              render={({ field }) => (
-                <Select
-                  value={field.value > 0 ? String(field.value) : undefined}
-                  disabled={
-                    props.optionsLoading ||
-                    selectedSlotId <= 0 ||
-                    matchingLines.length === 0
-                  }
-                  onValueChange={(value) => {
-                    if (!value) return
-                    field.onChange(Number(value))
-                    clearSimResult()
-                  }}
-                >
-                  <SelectTrigger
-                    id='rsr-target-line'
-                    className='w-full'
-                    aria-invalid={Boolean(form.formState.errors.target_line_id)}
-                  >
-                    <span
-                      data-slot='select-value'
-                      className={cn(
-                        'flex flex-1 truncate text-left',
-                        !selectedLineName && 'text-muted-foreground'
-                      )}
-                    >
-                      {selectedLineName ||
-                        (selectedSlotId > 0 && matchingLines.length === 0
-                          ? t('No route lines in this slot')
-                          : t('Select route line'))}
-                    </span>
-                  </SelectTrigger>
-                  <SelectContent alignItemWithTrigger={false}>
-                    <SelectGroup>
-                      {matchingLines.map((line) => (
-                        <SelectItem key={line.id} value={String(line.id)}>
-                          {line.name}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-              )}
-            />
-            <FieldDescription>
-              {t(
-                'After switching, new requests use the target line and its pricing.'
-              )}
-            </FieldDescription>
-            {form.formState.errors.target_line_id?.message && (
-              <FieldError>
-                {t(form.formState.errors.target_line_id.message)}
-              </FieldError>
-            )}
-          </Field>
-
           {/* Execution Mode */}
           <Field className='md:col-span-2'>
             <FieldLabel>{t('Execution mode')}</FieldLabel>
@@ -727,6 +725,35 @@ export function RuleEditor(props: RuleEditorProps) {
             />
           </Field>
 
+          {selectedMode === 'auto' && (
+            <Field className='md:col-span-2'>
+              <div className='flex items-center justify-between gap-3'>
+                <FieldLabel htmlFor='rsr-lock-on-switch'>
+                  {t('Lock route after switching')}
+                </FieldLabel>
+                <Controller
+                  control={form.control}
+                  name='lock_on_switch'
+                  render={({ field }) => (
+                    <Switch
+                      id='rsr-lock-on-switch'
+                      checked={field.value}
+                      onCheckedChange={(checked) => {
+                        field.onChange(checked)
+                        clearSimResult()
+                      }}
+                    />
+                  )}
+                />
+              </div>
+              <FieldDescription>
+                {t(
+                  'Users cannot change this slot until the original route is restored.'
+                )}
+              </FieldDescription>
+            </Field>
+          )}
+
           {/* Restore duration */}
           <Field
             className='md:col-span-2'
@@ -751,7 +778,9 @@ export function RuleEditor(props: RuleEditorProps) {
               />
               <InputGroupAddon align='inline-end'>
                 <InputGroupText>
-                  {t('min before restoring original config')}
+                  {watched.restore_minutes === 0
+                    ? t('No automatic restore')
+                    : t('min before restoring original config')}
                 </InputGroupText>
               </InputGroupAddon>
             </InputGroup>
@@ -761,7 +790,10 @@ export function RuleEditor(props: RuleEditorProps) {
                   key={preset}
                   type='button'
                   size='xs'
-                  variant={safeRestoreMin === preset ? 'default' : 'outline'}
+                  aria-pressed={watched.restore_minutes === preset}
+                  variant={
+                    watched.restore_minutes === preset ? 'default' : 'outline'
+                  }
                   className='rounded-full tabular-nums'
                   onClick={() => {
                     form.setValue('restore_minutes', preset, {
@@ -770,7 +802,9 @@ export function RuleEditor(props: RuleEditorProps) {
                     clearSimResult()
                   }}
                 >
-                  {t('{{minutes}} min', { minutes: preset })}
+                  {preset === 0
+                    ? t('No automatic restore')
+                    : t('{{minutes}} min', { minutes: preset })}
                 </Button>
               ))}
             </div>
@@ -904,9 +938,10 @@ export function RuleEditor(props: RuleEditorProps) {
               size='sm'
               disabled={
                 draftSimulateMutation.isPending ||
-                selectedChannelId <= 0 ||
+                (selectedChannelId <= 0 && selectedSourceLineId <= 0) ||
                 selectedSlotId <= 0 ||
-                selectedLineId <= 0
+                selectedLineId <= 0 ||
+                selectedSourceLineId === selectedLineId
               }
               onClick={handleRunDraftSimulation}
             >

@@ -230,9 +230,6 @@ func ListEffectiveRouteLineSelections(tokenId int) ([]EffectiveRouteLineSelectio
 		if line.SlotId == nil || *line.SlotId != slot.Id {
 			continue
 		}
-		if !line.Enabled && sourceBySlot[slot.Id] != RouteLineSourceCustom {
-			continue
-		}
 		selections = append(selections, EffectiveRouteLineSelection{
 			Slot:   slot,
 			Line:   line,

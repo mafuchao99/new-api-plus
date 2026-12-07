@@ -45,6 +45,7 @@ export type RouteSwitchSimulateOutcome =
 export type RouteSwitchRuleInput = {
   name: string
   channel_id: number
+  source_line_id: number
   request_type: RouteSwitchRequestType
   window_seconds: number
   threshold: number
@@ -52,12 +53,14 @@ export type RouteSwitchRuleInput = {
   target_line_id: number
   mode: RouteSwitchMode
   restore_minutes: number
+  lock_on_switch: boolean
   enabled: boolean
 }
 
 export type RouteSwitchRule = RouteSwitchRuleInput & {
   id: number
   channel_name: string
+  source_line_name: string
   slot_name: string
   target_line_name: string
   hits_24h: number
@@ -107,6 +110,7 @@ export type RouteSwitchRecord = {
   window_seconds: number
   request_type: RouteSwitchRequestType
   mode: RouteSwitchMode
+  lock_on_switch: boolean
   status: RouteSwitchRecordStatus
   created_at: number
   expires_at: number

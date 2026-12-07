@@ -277,7 +277,7 @@ export function RouteSwitchRules() {
         <div className='flex flex-col gap-4 pb-6'>
           <p className='text-muted-foreground text-sm'>
             {t(
-              "When a single token's requests on a source channel reach the threshold within the time window, automatically switch that token's route line for the target route slot."
+              'When a token reaches the request threshold on the source line, switch it to the target line in the same slot.'
             )}
           </p>
 
@@ -359,7 +359,7 @@ export function RouteSwitchRules() {
                         {t('Scope note:')}
                       </strong>{' '}
                       {t(
-                        'The source channel threshold is only a trigger condition. Automatic overrides apply only to the target route slot so new requests use the target line; the original manual configuration is preserved and restored automatically on expiry or manually anytime.'
+                        'New requests in the target route slot use the selected line. Automatic restoration is optional, and administrators can restore the original route at any time.'
                       )}
                     </span>
                   </div>

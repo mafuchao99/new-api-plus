@@ -177,7 +177,9 @@ export function RecordsPanel(props: RecordsPanelProps) {
 
             let statusTimingText = ''
             if (record.status === 'active') {
-              if (remainingMin !== null && remainingMin > 0) {
+              if (record.expires_at === 0) {
+                statusTimingText = t('No automatic restore')
+              } else if (remainingMin !== null && remainingMin > 0) {
                 statusTimingText = t(
                   'New requests use target line · Auto-restores in ~{{minutes}} min ({{time}})',
                   {
@@ -249,6 +251,9 @@ export function RecordsPanel(props: RecordsPanelProps) {
                   >
                     {t(RECORD_STATUS_LABEL_KEYS[record.status])}
                   </Badge>
+                  {record.status === 'active' && record.lock_on_switch && (
+                    <Badge variant='outline'>{t('Route locked')}</Badge>
+                  )}
                 </div>
 
                 <div className='bg-muted/50 flex flex-wrap items-center gap-2 rounded-lg px-3 py-2 text-xs'>

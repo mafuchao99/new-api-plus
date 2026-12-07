@@ -46,6 +46,7 @@ type ApiKeyEffectiveRouteLine struct {
 	RouteSlot ApiKeyRouteSlotSummary  `json:"route_slot"`
 	RouteLine *ApiKeyRouteLineSummary `json:"route_line,omitempty"`
 	IsCustom  bool                    `json:"is_custom"`
+	IsLocked  bool                    `json:"is_locked,omitempty"`
 }
 
 type tokenRouteTarget struct {
@@ -74,6 +75,42 @@ func replaceTokenRouteOverridesTx(tx *gorm.DB, tokenId int, overrides []ApiKeyRo
 		})
 	}
 	return tx.Create(&records).Error
+}
+
+// Keep each locked slot's saved preference intact even when a token edit sends
+// a complete replacement for all of the token's route preferences.
+func preserveAutomaticallyLockedRoutesTx(tx *gorm.DB, tokenId int, overrides []ApiKeyRouteOverrideInput) ([]ApiKeyRouteOverrideInput, error) {
+	locks, err := activeRouteSwitchLocks(tx, []int{tokenId})
+	if err != nil || len(locks) == 0 {
+		return overrides, err
+	}
+	lockedLines := make(map[int]int, len(locks))
+	slots := make([]int, 0, len(locks))
+	for _, lock := range locks {
+		lockedLines[lock.RouteSlotId] = lock.TargetLineId
+		slots = append(slots, lock.RouteSlotId)
+	}
+	var saved []ApiKeyRouteOverride
+	if err := tx.Where("token_id = ? AND route_slot_id IN ?", tokenId, slots).Find(&saved).Error; err != nil {
+		return nil, err
+	}
+	original := make(map[int]int, len(saved))
+	for _, preference := range saved {
+		original[preference.RouteSlotId] = preference.RouteLineId
+	}
+	result := make([]ApiKeyRouteOverrideInput, 0, len(overrides)+len(saved))
+	for _, override := range overrides {
+		line, locked := lockedLines[override.RouteSlotId]
+		if !locked {
+			result = append(result, override)
+		} else if override.RouteLineId != line && override.RouteLineId != original[override.RouteSlotId] {
+			return nil, errors.New("该密钥已被管理员锁定，不可切换，有问题联系管理员")
+		}
+	}
+	for _, preference := range saved {
+		result = append(result, ApiKeyRouteOverrideInput{RouteSlotId: preference.RouteSlotId, RouteLineId: preference.RouteLineId})
+	}
+	return result, nil
 }
 
 func ListTokenRouteOverridesByTokenIds(tokenIds []int) ([]ApiKeyRouteOverride, error) {

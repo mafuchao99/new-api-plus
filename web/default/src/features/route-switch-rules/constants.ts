@@ -32,11 +32,11 @@ export const THRESHOLD_MIN = 1
 export const THRESHOLD_MAX = 500
 export const THRESHOLD_DEFAULT = 20
 
-export const RESTORE_MINUTES_MIN = 1
+export const RESTORE_MINUTES_MIN = 0
 export const RESTORE_MINUTES_MAX = 1440
 export const RESTORE_MINUTES_DEFAULT = 15
 
-export const RESTORE_PRESET_MINUTES = [5, 15, 30, 60] as const
+export const RESTORE_PRESET_MINUTES = [5, 15, 30, 60, 0] as const
 
 export const DEFAULT_RECORDS_PAGE_SIZE = 20
 

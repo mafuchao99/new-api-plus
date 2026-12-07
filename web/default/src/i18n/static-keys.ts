@@ -696,5 +696,6 @@ export const STATIC_I18N_KEYS = [
   'Threshold must be between 1 and 500 requests',
   'Please select a target route slot',
   'Please select a target route line',
-  'Restore duration must be between 1 and 1440 minutes',
+  'Enter 0 for no automatic restore, or 1 to 1440 minutes',
+  'Choose different source and target lines',
 ] as const

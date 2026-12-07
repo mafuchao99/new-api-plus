@@ -97,6 +97,7 @@ export const apiKeyEffectiveRouteLineSchema = z.object({
     })
     .nullish(),
   is_custom: z.boolean(),
+  is_locked: z.boolean().optional(),
 })
 
 // ============================================================================

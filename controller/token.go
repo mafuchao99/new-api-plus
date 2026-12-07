@@ -1009,6 +1009,14 @@ func enrichTokensWithRouteStrategies(tokens []*model.Token) error {
 	if err != nil {
 		return err
 	}
+	locks, err := model.ListActiveRouteSwitchLocks(tokenIds)
+	if err != nil {
+		return err
+	}
+	locksByTokenSlot := make(map[[2]int]int, len(locks))
+	for _, lock := range locks {
+		locksByTokenSlot[[2]int{lock.TokenId, lock.RouteSlotId}] = lock.TargetLineId
+	}
 	slots, err := model.ListRouteSlots()
 	if err != nil {
 		return err
@@ -1060,6 +1068,11 @@ func enrichTokensWithRouteStrategies(tokens []*model.Token) error {
 				*token.LockedRouteSlotId == slot.Id {
 				lineId = *token.LockedRouteLineId
 				item.IsCustom = true
+				item.IsLocked = true
+			} else if lockedLineId, ok := locksByTokenSlot[[2]int{token.Id, slot.Id}]; ok {
+				lineId = lockedLineId
+				item.IsCustom = true
+				item.IsLocked = true
 			} else if override, ok := overridesByTokenSlot[token.Id][slot.Id]; ok {
 				lineId = override.RouteLineId
 				item.IsCustom = true

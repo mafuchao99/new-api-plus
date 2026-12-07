@@ -97,7 +97,11 @@ import {
   transformFormDataToPayload,
   transformApiKeyToFormDefaults,
 } from '../lib'
-import { type ApiKey, type ApiKeyRouteLine } from '../types'
+import type {
+  ApiKey,
+  ApiKeyEffectiveRouteLine,
+  ApiKeyRouteLine,
+} from '../types'
 import {
   ApiKeyGroupCombobox,
   type ApiKeyGroupOption,
@@ -149,6 +153,9 @@ export function ApiKeysMutateDrawer({
   const [slotRouteOverrides, setSlotRouteOverrides] = useState<
     Record<string, string>
   >({})
+  const [lockedRoutes, setLockedRoutes] = useState<ApiKeyEffectiveRouteLine[]>(
+    []
+  )
   // Fetch models
   const { data: modelsData } = useQuery({
     queryKey: ['user-models'],
@@ -194,37 +201,40 @@ export function ApiKeysMutateDrawer({
       const routeLines = routeOptionLines
         .filter((line) => line.slot_id === slot.id)
         .map((line) => {
-          const channelModels = Array.from(
-            new Set(
+          const channelModels = [
+            ...new Set(
               (line.bindings ?? []).flatMap((binding) =>
                 binding.enabled === false
                   ? []
                   : parseChannelModels(binding.channel?.models)
               )
-            )
+            ),
+          ]
+          const modelPrices = line.model_prices ?? []
+          const enabledPrices = modelPrices.filter(
+            (price) => price.enabled !== false
           )
+          let billingMode = 'ratio'
+          if (
+            enabledPrices.some((price) => price.billing_mode === 'per_request')
+          ) {
+            billingMode = 'per_request'
+          } else if (enabledPrices.length > 0) {
+            billingMode = 'custom'
+          }
           return {
             id: String(line.id),
             code: line.code,
             name: line.name,
             description: line.description || '',
-            billingMode: (line.model_prices ?? []).some(
-              (price) =>
-                price.enabled !== false && price.billing_mode === 'per_request'
-            )
-              ? 'per_request'
-              : (line.model_prices ?? []).some(
-                    (price) => price.enabled !== false
-                  )
-                ? 'custom'
-                : 'ratio',
+            billingMode,
             defaultRatio: line.default_ratio,
-            modelPrices: line.model_prices ?? [],
+            modelPrices,
             channelModels,
           }
         })
-      const modelNames = Array.from(
-        new Set(
+      const modelNames = [
+        ...new Set(
           routeLines.flatMap((line) =>
             line.channelModels.length > 0
               ? line.channelModels
@@ -232,8 +242,8 @@ export function ApiKeysMutateDrawer({
                   .filter((price) => price.enabled !== false)
                   .map((price) => price.model_name)
           )
-        )
-      )
+        ),
+      ]
 
       return {
         id: String(slot.id),
@@ -258,29 +268,47 @@ export function ApiKeysMutateDrawer({
 
   // Load existing data when updating
   useEffect(() => {
+    let canceled = false
     if (open && isUpdate && currentRow) {
-      getApiKey(currentRow.id).then((result) => {
-        if (result.success && result.data) {
-          form.reset(transformApiKeyToFormDefaults(result.data))
-          const routeOverrides = result.data.route_overrides ?? []
-          const overrides = Object.fromEntries(
-            routeOverrides.map((override) => [
-              String(override.route_slot_id),
-              String(override.route_line_id),
-            ])
-          )
-          setRoutePolicyMode(
-            routeOverrides.length > 0 ? 'custom' : 'follow_default'
-          )
-          setSlotRouteOverrides(overrides)
-        }
-      })
+      setLockedRoutes(
+        currentRow.effective_route_lines?.filter((route) => route.is_locked) ??
+          []
+      )
+      getApiKey(currentRow.id)
+        .then((result) => {
+          if (!canceled && result.success && result.data) {
+            form.reset(transformApiKeyToFormDefaults(result.data))
+            const routeOverrides = result.data.route_overrides ?? []
+            const overrides = Object.fromEntries(
+              routeOverrides.map((override) => [
+                String(override.route_slot_id),
+                String(override.route_line_id),
+              ])
+            )
+            setRoutePolicyMode(
+              routeOverrides.length > 0 ? 'custom' : 'follow_default'
+            )
+            setSlotRouteOverrides(overrides)
+            setLockedRoutes(
+              result.data.effective_route_lines?.filter(
+                (route) => route.is_locked
+              ) ?? []
+            )
+          }
+        })
+        .catch(() => {
+          if (!canceled) toast.error(t(ERROR_MESSAGES.UNEXPECTED))
+        })
     } else if (open && !isUpdate) {
       form.reset(getApiKeyFormDefaultValues())
       setRoutePolicyMode('follow_default')
       setSlotRouteOverrides({})
+      setLockedRoutes([])
     }
-  }, [open, isUpdate, currentRow, form])
+    return () => {
+      canceled = true
+    }
+  }, [open, isUpdate, currentRow, form, t])
 
   // Correct group after groups load: if the form value is not in available groups, fall back
   useEffect(() => {
@@ -302,7 +330,14 @@ export function ApiKeysMutateDrawer({
     if (routePolicyMode !== 'custom') return []
     return Object.entries(slotRouteOverrides).flatMap(
       ([routeSlotId, selectedLineId]) => {
-        if (!selectedLineId) return []
+        if (
+          !selectedLineId ||
+          lockedRoutes.some(
+            (route) => String(route.route_slot.id) === routeSlotId
+          )
+        ) {
+          return []
+        }
         return [
           {
             route_slot_id: Number(routeSlotId),
@@ -370,7 +405,7 @@ export function ApiKeysMutateDrawer({
           triggerRefresh()
         }
       }
-    } catch (_error) {
+    } catch {
       toast.error(t(ERROR_MESSAGES.UNEXPECTED))
     } finally {
       setIsSubmitting(false)
@@ -687,7 +722,15 @@ export function ApiKeysMutateDrawer({
                     </div>
                   )}
                   {routeSlotOptions.map((slot) => {
-                    const effectiveLine = getEffectiveRouteLine(slot)
+                    const lockedRoute = lockedRoutes.find(
+                      (route) => String(route.route_slot.id) === slot.id
+                    )
+                    const effectiveLine = lockedRoute
+                      ? slot.routeLines.find(
+                          (line) =>
+                            line.id === String(lockedRoute.route_line?.id)
+                        )
+                      : getEffectiveRouteLine(slot)
                     const overrideLineId = slotRouteOverrides[slot.id]
                     const isOverridden =
                       routePolicyMode === 'custom' && Boolean(overrideLineId)
@@ -711,15 +754,19 @@ export function ApiKeysMutateDrawer({
                                 <Badge variant='outline' className='font-mono'>
                                   {slot.code}
                                 </Badge>
-                                {isOverridden ? (
-                                  <Badge variant='secondary'>
-                                    {t('Custom')}
-                                  </Badge>
-                                ) : (
-                                  <Badge variant='outline'>
-                                    {t('Default')}
-                                  </Badge>
+                                {lockedRoute && (
+                                  <Badge variant='outline'>{t('Locked')}</Badge>
                                 )}
+                                {!lockedRoute &&
+                                  (isOverridden ? (
+                                    <Badge variant='secondary'>
+                                      {t('Custom')}
+                                    </Badge>
+                                  ) : (
+                                    <Badge variant='outline'>
+                                      {t('Default')}
+                                    </Badge>
+                                  ))}
                               </div>
                               <div className='text-muted-foreground mt-1 text-xs'>
                                 {slot.description || t('No description')}
@@ -727,7 +774,9 @@ export function ApiKeysMutateDrawer({
                             </div>
                             <div className='flex shrink-0 flex-wrap justify-end gap-1'>
                               <Badge variant='secondary'>
-                                {effectiveLine?.name ?? t('No route line')}
+                                {effectiveLine?.name ??
+                                  lockedRoute?.route_line?.name ??
+                                  t('No route line')}
                               </Badge>
                               <Badge variant='outline'>
                                 {getRouteLineBillingLabel(effectiveLine)}
@@ -735,7 +784,7 @@ export function ApiKeysMutateDrawer({
                             </div>
                           </div>
 
-                          {routePolicyMode === 'custom' && (
+                          {routePolicyMode === 'custom' && !lockedRoute && (
                             <Select
                               items={[
                                 {

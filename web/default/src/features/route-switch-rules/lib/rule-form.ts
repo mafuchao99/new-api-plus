@@ -37,43 +37,61 @@ import type {
   RouteSwitchRuleInput,
 } from '../types'
 
-export const routeSwitchRuleFormSchema = z.object({
-  name: z
-    .string()
-    .trim()
-    .min(1, 'Rule name is required')
-    .max(64, 'Rule name must be 64 characters or less'),
-  channel_id: z.number().int().positive('Please select a source channel'),
-  request_type: z.enum(['non_stream', 'stream', 'all']),
-  window_seconds: z
-    .number()
-    .int()
-    .min(WINDOW_SECONDS_MIN, 'Window must be between 10 and 600 seconds')
-    .max(WINDOW_SECONDS_MAX, 'Window must be between 10 and 600 seconds'),
-  threshold: z
-    .number()
-    .int()
-    .min(THRESHOLD_MIN, 'Threshold must be between 1 and 500 requests')
-    .max(THRESHOLD_MAX, 'Threshold must be between 1 and 500 requests'),
-  route_slot_id: z.number().int().positive('Please select a target route slot'),
-  target_line_id: z
-    .number()
-    .int()
-    .positive('Please select a target route line'),
-  mode: z.enum(['observe', 'auto']),
-  restore_minutes: z
-    .number()
-    .int()
-    .min(
-      RESTORE_MINUTES_MIN,
-      'Restore duration must be between 1 and 1440 minutes'
-    )
-    .max(
-      RESTORE_MINUTES_MAX,
-      'Restore duration must be between 1 and 1440 minutes'
-    ),
-  enabled: z.boolean(),
-})
+export const routeSwitchRuleFormSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(1, 'Rule name is required')
+      .max(64, 'Rule name must be 64 characters or less'),
+    channel_id: z.number().int().nonnegative(),
+    source_line_id: z.number().int().nonnegative(),
+    request_type: z.enum(['non_stream', 'stream', 'all']),
+    window_seconds: z
+      .number()
+      .int()
+      .min(WINDOW_SECONDS_MIN, 'Window must be between 10 and 600 seconds')
+      .max(WINDOW_SECONDS_MAX, 'Window must be between 10 and 600 seconds'),
+    threshold: z
+      .number()
+      .int()
+      .min(THRESHOLD_MIN, 'Threshold must be between 1 and 500 requests')
+      .max(THRESHOLD_MAX, 'Threshold must be between 1 and 500 requests'),
+    route_slot_id: z
+      .number()
+      .int()
+      .positive('Please select a target route slot'),
+    target_line_id: z
+      .number()
+      .int()
+      .positive('Please select a target route line'),
+    mode: z.enum(['observe', 'auto']),
+    restore_minutes: z
+      .number()
+      .int()
+      .min(
+        RESTORE_MINUTES_MIN,
+        'Enter 0 for no automatic restore, or 1 to 1440 minutes'
+      )
+      .max(
+        RESTORE_MINUTES_MAX,
+        'Enter 0 for no automatic restore, or 1 to 1440 minutes'
+      ),
+    lock_on_switch: z.boolean(),
+    enabled: z.boolean(),
+  })
+  .refine((rule) => rule.source_line_id > 0 || rule.channel_id > 0, {
+    path: ['source_line_id'],
+    message: 'Select source route line',
+  })
+  .refine(
+    (rule) =>
+      rule.source_line_id !== rule.target_line_id || rule.target_line_id === 0,
+    {
+      path: ['target_line_id'],
+      message: 'Choose different source and target lines',
+    }
+  )
 
 export type RouteSwitchRuleFormValues = z.infer<
   typeof routeSwitchRuleFormSchema
@@ -90,23 +108,22 @@ export function getLinesForSlot(
 export function createDefaultRuleFormValues(
   options?: RouteSwitchOptions
 ): RouteSwitchRuleFormValues {
-  const firstChannelId = options?.channels[0]?.id ?? 0
   const firstSlotId = options?.slots[0]?.id ?? 0
   const matchingLines = options
     ? getLinesForSlot(options.lines, firstSlotId)
     : []
-  const firstLineId = matchingLines[0]?.id ?? 0
-
   return {
     name: '',
-    channel_id: firstChannelId,
+    channel_id: 0,
+    source_line_id: matchingLines[0]?.id ?? 0,
     request_type: 'non_stream',
     window_seconds: WINDOW_SECONDS_DEFAULT,
     threshold: THRESHOLD_DEFAULT,
     route_slot_id: firstSlotId,
-    target_line_id: firstLineId,
+    target_line_id: matchingLines[1]?.id ?? 0,
     mode: 'observe',
     restore_minutes: RESTORE_MINUTES_DEFAULT,
+    lock_on_switch: false,
     enabled: false,
   }
 }
@@ -117,6 +134,7 @@ export function ruleToFormValues(
   return {
     name: rule.name,
     channel_id: rule.channel_id,
+    source_line_id: rule.source_line_id ?? 0,
     request_type: rule.request_type,
     window_seconds: rule.window_seconds,
     threshold: rule.threshold,
@@ -124,6 +142,7 @@ export function ruleToFormValues(
     target_line_id: rule.target_line_id,
     mode: rule.mode,
     restore_minutes: rule.restore_minutes,
+    lock_on_switch: rule.lock_on_switch ?? false,
     enabled: rule.enabled,
   }
 }
@@ -134,6 +153,7 @@ export function formValuesToRuleInput(
   return {
     name: values.name.trim(),
     channel_id: values.channel_id,
+    source_line_id: values.source_line_id,
     request_type: values.request_type,
     window_seconds: values.window_seconds,
     threshold: values.threshold,
@@ -141,6 +161,7 @@ export function formValuesToRuleInput(
     target_line_id: values.target_line_id,
     mode: values.mode,
     restore_minutes: values.restore_minutes,
+    lock_on_switch: values.mode === 'auto' && values.lock_on_switch,
     enabled: values.enabled,
   }
 }

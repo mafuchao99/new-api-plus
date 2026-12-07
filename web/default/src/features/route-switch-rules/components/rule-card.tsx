@@ -43,6 +43,20 @@ export function RuleCard(props: RuleCardProps) {
   const lastHitFormatted = formatUnixSeconds(rule.last_hit_at)
   const requestTypeLabel = t(getRequestTypeShortLabelKey(rule.request_type))
 
+  let actionDescription
+  if (rule.mode === 'observe') {
+    actionDescription = t(
+      'Records matched hits without changing the token route line'
+    )
+  } else if (rule.restore_minutes === 0) {
+    actionDescription = t('No automatic restore')
+  } else {
+    actionDescription = t(
+      'Applies to new requests · Auto-restores after {{minutes}} min',
+      { minutes: rule.restore_minutes }
+    )
+  }
+
   return (
     <article
       aria-label={rule.name}
@@ -139,7 +153,11 @@ export function RuleCard(props: RuleCardProps) {
             {t('Trigger condition (source threshold)')}
           </div>
           <div className='text-foreground text-sm font-medium break-words'>
-            {rule.channel_name || `#${rule.channel_id}`}
+            {rule.source_line_id > 0
+              ? rule.source_line_name || `#${rule.source_line_id}`
+              : t('Legacy channel: {{name}}', {
+                  name: rule.channel_name || `#${rule.channel_id}`,
+                })}
           </div>
           <div className='text-muted-foreground mt-1 text-xs tabular-nums'>
             {t(
@@ -176,15 +194,13 @@ export function RuleCard(props: RuleCardProps) {
                 })}
           </div>
           <div className='text-muted-foreground mt-1 text-xs tabular-nums'>
-            {rule.mode === 'auto'
-              ? t(
-                  'Applies to new requests · Auto-restores after {{minutes}} min',
-                  { minutes: rule.restore_minutes }
-                )
-              : t(
-                  'Records matched hits without changing the token route line'
-                )}
+            {actionDescription}
           </div>
+          {rule.mode === 'auto' && rule.lock_on_switch && (
+            <div className='text-muted-foreground mt-1 text-xs'>
+              {t('Lock route after switching')}
+            </div>
+          )}
         </div>
       </div>
 

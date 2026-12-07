@@ -95,64 +95,86 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 
 	matchedLines := make([]routeLineMatchedChannels, 0, len(selections))
 	unavailableCustomLines := make([]unavailableCustomRouteLine, 0)
+	var unavailableDefaults []model.EffectiveRouteLineSelection
 	for _, selection := range selections {
-		if !selection.Line.Enabled {
-			if selection.Source == model.RouteLineSourceCustom {
-				unavailableCustomLines = append(unavailableCustomLines, unavailableCustomRouteLine{
+		lineBindings := bindingsByLine[selection.Line.Id]
+		if selection.Line.Enabled {
+			candidates := filterRouteLineBindings(lineBindings, param.ModelName, param.RequestPath)
+			if len(candidates) > 0 {
+				matchedLines = append(matchedLines, routeLineMatchedChannels{
 					selection: selection,
-					bindings:  bindingsByLine[selection.Line.Id],
+					bindings:  candidates,
 				})
+				continue
 			}
-			continue
 		}
-		candidates := filterRouteLineBindings(bindingsByLine[selection.Line.Id], param.ModelName, param.RequestPath)
-		if len(candidates) == 0 {
-			if selection.Source == model.RouteLineSourceCustom {
-				unavailableCustomLines = append(unavailableCustomLines, unavailableCustomRouteLine{
-					selection: selection,
-					bindings:  bindingsByLine[selection.Line.Id],
-				})
-			}
-			continue
+		if selection.Source == model.RouteLineSourceCustom {
+			unavailableCustomLines = append(unavailableCustomLines, unavailableCustomRouteLine{
+				selection: selection,
+				bindings:  lineBindings,
+			})
+		} else if !switchChecked && (routeLineBindingsClaimModel(lineBindings, param.ModelName, param.RequestPath) ||
+			routeLineModelPricesClaimModel(selection.Line.ModelPrices, param.ModelName)) {
+			unavailableDefaults = append(unavailableDefaults, selection)
 		}
-		matchedLines = append(matchedLines, routeLineMatchedChannels{
-			selection: selection,
-			bindings:  candidates,
-		})
 	}
 
-	if failedSelection, err := findUnavailableCustomRouteLineForModel(unavailableCustomLines, param.ModelName, param.RequestPath); err != nil {
+	failedSelection, err := findUnavailableCustomRouteLineForModel(unavailableCustomLines, param.ModelName, param.RequestPath)
+	if err != nil {
 		clearRouteLineContext(param.Ctx)
 		return nil, nil, true, err
-	} else if failedSelection != nil {
-		clearRouteLineContext(param.Ctx)
-		return nil, failedSelection, true, fmt.Errorf("所选线路「%s」暂无可用渠道或线路已关闭，请联系管理员或在 API 密钥中切换线路", failedSelection.Line.Name)
 	}
 
-	if len(matchedLines) == 0 {
-		clearRouteLineContext(param.Ctx)
-		return nil, nil, false, nil
-	}
-
-	if len(matchedLines) > 1 {
-		selected := matchedLines[0].selection
-		logger.LogWarn(param.Ctx, fmt.Sprintf(
-			"模型 %s 同时命中 %d 条线路，按槽位排序使用线路#%d（%s），请检查线路模型覆盖是否重复",
-			param.ModelName,
-			len(matchedLines),
-			selected.Line.Id,
-			selected.Line.Name,
-		))
-	}
-
-	selected := matchedLines[0]
 	var automatic *routeSwitchRequestSelection
-	if !switchChecked {
-		automatic, bindings = resolveRouteSwitchSelection(param, tokenId, selected.selection)
-		if automatic != nil {
-			selected.selection = automatic.selection
-			selected.bindings = bindings
+	var selected routeLineMatchedChannels
+	if failedSelection != nil || len(matchedLines) == 0 {
+		// Only locks survive an unavailable original line. Keep the original
+		// slot's model scope so the target cannot take traffic from other slots.
+		fallbacks := unavailableDefaults
+		if failedSelection != nil {
+			fallbacks = []model.EffectiveRouteLineSelection{*failedSelection}
 		}
+		if !switchChecked {
+			for _, original := range fallbacks {
+				automatic, bindings, err = resolveRouteSwitchSelection(param, tokenId, original, true)
+				if err != nil {
+					clearRouteLineContext(param.Ctx)
+					return nil, &original, true, err
+				}
+				if automatic != nil {
+					break
+				}
+			}
+		}
+		if automatic == nil {
+			clearRouteLineContext(param.Ctx)
+			if failedSelection != nil {
+				return nil, failedSelection, true, fmt.Errorf("所选线路「%s」暂无可用渠道或线路已关闭，请联系管理员或在 API 密钥中切换线路", failedSelection.Line.Name)
+			}
+			return nil, nil, false, nil
+		}
+	} else {
+		selected = matchedLines[0]
+		if len(matchedLines) > 1 {
+			logger.LogWarn(param.Ctx, fmt.Sprintf(
+				"模型 %s 同时命中 %d 条线路，按槽位排序使用线路#%d（%s），请检查线路模型覆盖是否重复",
+				param.ModelName,
+				len(matchedLines),
+				selected.selection.Line.Id,
+				selected.selection.Line.Name,
+			))
+		}
+		if !switchChecked {
+			automatic, bindings, err = resolveRouteSwitchSelection(param, tokenId, selected.selection, false)
+			if err != nil {
+				clearRouteLineContext(param.Ctx)
+				return nil, &selected.selection, true, err
+			}
+		}
+	}
+	if automatic != nil {
+		selected.selection = automatic.selection
+		selected.bindings = bindings
 	}
 	channel, err := selectRouteLineBindingChannel(selected.bindings, param.GetRetry())
 	if err != nil {

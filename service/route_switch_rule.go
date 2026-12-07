@@ -4,38 +4,43 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"gorm.io/gorm"
 )
 
-// Resolve the original route slot first so a temporary override cannot capture
+// Resolve the original route slot first so an automatic override cannot capture
 // a model that would otherwise use a different slot and billing policy.
-func resolveRouteSwitchSelection(param *RetryParam, tokenId int, original model.EffectiveRouteLineSelection) (*routeSwitchRequestSelection, []model.ChannelRouteBinding) {
+func resolveRouteSwitchSelection(param *RetryParam, tokenId int, original model.EffectiveRouteLineSelection, lockedOnly bool) (*routeSwitchRequestSelection, []model.ChannelRouteBinding, error) {
 	ctx, cancel := context.WithTimeout(param.Ctx.Request.Context(), 300*time.Millisecond)
 	defer cancel()
 	override, err := model.GetActiveRouteSwitchOverride(ctx, tokenId, original.Slot.Id, common.GetTimestamp())
 	if err != nil {
-		logger.LogWarn(param.Ctx, fmt.Sprintf("load automatic route overrides: %s", err))
-		return nil, nil
+		return nil, nil, fmt.Errorf("读取令牌线路切换状态失败: %w", err)
 	}
-	if override == nil || override.TargetLineId == original.Line.Id {
-		return nil, nil
+	if override == nil || (lockedOnly && !override.LockOnSwitch) {
+		return nil, nil, nil
+	}
+	if !lockedOnly && override.TargetLineId == original.Line.Id {
+		return nil, nil, nil
 	}
 	config := model.RouteSwitchRuleConfig{ChannelId: override.ChannelId, RouteSlotId: override.RouteSlotId, TargetLineId: override.TargetLineId}
 	line, candidates, err := routeSwitchTarget(ctx, &config, param.ModelName, param.RequestPath)
 	if err != nil || len(candidates) == 0 {
-		return nil, nil
+		if override.LockOnSwitch {
+			return nil, nil, errors.New("锁定线路暂无可用渠道，请联系管理员")
+		}
+		return nil, nil, nil
 	}
 	return &routeSwitchRequestSelection{
 		selection:       model.EffectiveRouteLineSelection{Slot: original.Slot, Line: *line, Source: model.RouteLineSourceAutomatic},
 		sourceChannelId: override.ChannelId,
-	}, candidates
+	}, candidates, nil
 }
 
 type RouteSwitchSimulation struct {
@@ -58,25 +63,39 @@ func ValidateRouteSwitchRule(ctx context.Context, config *model.RouteSwitchRuleC
 		return errors.New("invalid execution mode")
 	}
 	if config.WindowSeconds < 10 || config.WindowSeconds > 600 || config.Threshold < 1 || config.Threshold > 500 ||
-		config.RestoreMinutes < 1 || config.RestoreMinutes > 1440 {
+		config.RestoreMinutes < 0 || config.RestoreMinutes > 1440 {
 		return errors.New("invalid request window, threshold, or restore time")
 	}
-	if config.ChannelId <= 0 || config.RouteSlotId <= 0 || config.TargetLineId <= 0 {
-		return errors.New("source channel, route slot, and target line are required")
+	if config.RouteSlotId <= 0 || config.TargetLineId <= 0 || config.ChannelId < 0 || config.SourceLineId < 0 ||
+		(config.ChannelId > 0) == (config.SourceLineId > 0) {
+		return errors.New("select one source and a target route line")
 	}
-	channel, err := model.GetChannelById(config.ChannelId, false)
-	if err != nil {
-		return err
-	}
-	if channel.Status != common.ChannelStatusEnabled {
-		return errors.New("source channel is disabled")
+	if config.SourceLineId > 0 {
+		if config.SourceLineId == config.TargetLineId {
+			return errors.New("source and target route lines must be different")
+		}
+		source, err := model.GetRouteLineById(config.SourceLineId)
+		if err != nil {
+			return err
+		}
+		if !source.Enabled || source.SlotId == nil || *source.SlotId != config.RouteSlotId {
+			return errors.New("source route line must be enabled and belong to the selected slot")
+		}
+	} else {
+		channel, err := model.GetChannelById(config.ChannelId, false)
+		if err != nil {
+			return err
+		}
+		if channel.Status != common.ChannelStatusEnabled {
+			return errors.New("source channel is disabled")
+		}
 	}
 	_, candidates, err := routeSwitchTarget(ctx, config, "", "")
 	if err != nil {
 		return err
 	}
 	if len(candidates) == 0 {
-		return errors.New("target line must belong to the selected slot and have an enabled channel other than the source channel")
+		return errors.New("target line must belong to the selected slot and have an eligible enabled channel")
 	}
 	return nil
 }
@@ -136,6 +155,7 @@ var routeSwitchRules struct {
 	sync.Mutex
 	refreshAt time.Time
 	byChannel map[int][]model.RouteSwitchRule
+	byLine    map[int][]model.RouteSwitchRule
 }
 
 func InvalidateRouteSwitchRules() {
@@ -144,7 +164,7 @@ func InvalidateRouteSwitchRules() {
 	routeSwitchRules.refreshAt = time.Time{}
 }
 
-func routeSwitchRulesForChannel(ctx context.Context, channelId int, now time.Time) ([]model.RouteSwitchRule, error) {
+func routeSwitchRulesForAttempt(ctx context.Context, attempt RouteSwitchAttempt, now time.Time) ([]model.RouteSwitchRule, error) {
 	routeSwitchRules.Lock()
 	defer routeSwitchRules.Unlock()
 	if !now.Before(routeSwitchRules.refreshAt) {
@@ -152,15 +172,32 @@ func routeSwitchRulesForChannel(ctx context.Context, channelId int, now time.Tim
 		routeSwitchRules.refreshAt = now.Add(3 * time.Second)
 		if err != nil {
 			routeSwitchRules.byChannel = nil
+			routeSwitchRules.byLine = nil
 			return nil, err
 		}
 		byChannel := make(map[int][]model.RouteSwitchRule)
+		byLine := make(map[int][]model.RouteSwitchRule)
 		for _, rule := range rules {
-			byChannel[rule.ChannelId] = append(byChannel[rule.ChannelId], rule)
+			if rule.SourceLineId > 0 {
+				byLine[rule.SourceLineId] = append(byLine[rule.SourceLineId], rule)
+			} else {
+				byChannel[rule.ChannelId] = append(byChannel[rule.ChannelId], rule)
+			}
 		}
 		routeSwitchRules.byChannel = byChannel
+		routeSwitchRules.byLine = byLine
 	}
-	return routeSwitchRules.byChannel[channelId], nil
+	channelRules := routeSwitchRules.byChannel[attempt.ChannelId]
+	lineRules := routeSwitchRules.byLine[attempt.RouteLineId]
+	if len(channelRules) == 0 {
+		return lineRules, nil
+	}
+	if len(lineRules) == 0 {
+		return channelRules, nil
+	}
+	rules := slices.Concat(channelRules, lineRules)
+	slices.SortFunc(rules, func(a, b model.RouteSwitchRule) int { return a.Id - b.Id })
+	return rules, nil
 }
 
 type RouteSwitchAttempt struct {
@@ -168,6 +205,7 @@ type RouteSwitchAttempt struct {
 	ChannelId   int
 	ChannelName string
 	RouteSlotId int
+	RouteLineId int
 	RouteLine   string
 	RequestId   string
 	ModelName   string
@@ -182,7 +220,7 @@ func TrackRouteSwitchAttempt(ctx context.Context, attempt RouteSwitchAttempt) er
 	now := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
-	rules, err := routeSwitchRulesForChannel(ctx, attempt.ChannelId, now)
+	rules, err := routeSwitchRulesForAttempt(ctx, attempt, now)
 	if err != nil {
 		return err
 	}
