@@ -16,19 +16,39 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
-import { useAuthStore } from '@/stores/auth-store'
-import { Markdown } from '@/components/ui/markdown'
+
 import { PublicLayout } from '@/components/layout'
 import { Footer } from '@/components/layout/components/footer'
-import { CTA, Features, Hero, HowItWorks, Stats } from './components'
+import { Markdown } from '@/components/ui/markdown'
+import { getRoutePricing } from '@/features/pricing-route-preview/api'
+import { useAuthStore } from '@/stores/auth-store'
+
+import {
+  EcosystemStrip,
+  EnterpriseBento,
+  FaqAndCta,
+  Hero,
+  HowItWorks,
+  ModelShowcase,
+} from './components'
 import { useHomePageContent } from './hooks'
 
 export function Home() {
   const { t } = useTranslation()
   const { auth } = useAuthStore()
-  const isAuthenticated = !!auth.user
+  const currentUserId = auth.user?.id ?? null
+  const isAuthenticated = Boolean(auth.user)
   const { content, isLoaded, isUrl } = useHomePageContent()
+
+  const routePricingQuery = useQuery({
+    queryKey: ['route-pricing', currentUserId],
+    queryFn: getRoutePricing,
+    staleTime: 2 * 60 * 1000,
+    enabled: isLoaded && !content,
+    retry: false,
+  })
 
   if (!isLoaded) {
     return (
@@ -47,6 +67,7 @@ export function Home() {
           {isUrl ? (
             <iframe
               src={content}
+              sandbox='allow-scripts allow-forms allow-popups'
               className='h-screen w-full border-none'
               title={t('Custom Home Page')}
             />
@@ -62,11 +83,18 @@ export function Home() {
 
   return (
     <PublicLayout showMainContainer={false}>
-      <Hero isAuthenticated={isAuthenticated} />
-      <Stats />
-      <Features />
+      <Hero
+        isAuthenticated={isAuthenticated}
+        pricingData={routePricingQuery.data}
+      />
+      <EcosystemStrip />
+      <ModelShowcase
+        pricingData={routePricingQuery.data}
+        isLoading={routePricingQuery.isLoading}
+      />
+      <EnterpriseBento />
       <HowItWorks />
-      <CTA isAuthenticated={isAuthenticated} />
+      <FaqAndCta isAuthenticated={isAuthenticated} />
       <Footer />
     </PublicLayout>
   )

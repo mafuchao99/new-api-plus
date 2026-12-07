@@ -16,8 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Settings, Zap, BarChart3 } from 'lucide-react'
+import { KeyRound, Route, Terminal } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
+
 import { AnimateInView } from '@/components/animate-in-view'
 
 export function HowItWorks() {
@@ -25,59 +26,61 @@ export function HowItWorks() {
 
   const steps = [
     {
-      num: '1',
-      title: t('Configure'),
+      num: '01',
+      title: t('Create your API Key'),
       desc: t(
-        'Add your API keys, set up channels and configure access permissions'
+        'Sign up and generate an API key in seconds—set optional quota limits, expiration, and allowed models.'
       ),
-      icon: <Settings className='size-6' strokeWidth={1.5} />,
+      icon: <KeyRound className='size-5' strokeWidth={1.75} />,
     },
     {
-      num: '2',
-      title: t('Connect'),
+      num: '02',
+      title: t('Pick your route line'),
       desc: t(
-        'Connect through OpenAI, Claude, Gemini, and other compatible API routes'
+        'Use the default smart routing or pin specific API keys to economy or enterprise dedicated route pools.'
       ),
-      icon: <Zap className='size-6' strokeWidth={1.5} />,
+      icon: <Route className='size-5' strokeWidth={1.75} />,
     },
     {
-      num: '3',
-      title: t('Monitor'),
-      desc: t('Track usage, costs and performance with real-time analytics'),
-      icon: <BarChart3 className='size-6' strokeWidth={1.5} />,
+      num: '03',
+      title: t('Swap Base URL & ship'),
+      desc: t(
+        'Point Claude Code, Cursor, Cherry Studio, or your existing OpenAI/Anthropic SDK to this gateway and start calling.'
+      ),
+      icon: <Terminal className='size-5' strokeWidth={1.75} />,
     },
   ]
 
   return (
-    <section className='border-border/40 relative z-10 border-t px-6 py-24 md:py-32'>
-      <div className='mx-auto max-w-6xl'>
-        <AnimateInView className='mb-16 text-center md:mb-20'>
-          <p className='text-muted-foreground mb-3 text-xs font-medium tracking-widest uppercase'>
-            {t('How It Works')}
+    <section className='border-border/50 bg-muted/15 relative z-10 border-t px-4 py-16 sm:px-6 md:py-20'>
+      <div className='mx-auto max-w-7xl'>
+        <AnimateInView className='mb-10 text-center'>
+          <p className='text-primary mb-2 text-xs font-semibold tracking-wider uppercase'>
+            {t('Quick Start')}
           </p>
-          <h2 className='text-2xl font-bold tracking-tight md:text-3xl'>
-            {t('Three steps to get started')}
+          <h2 className='text-2xl font-bold tracking-tight sm:text-3xl'>
+            {t('Three steps from signup to production')}
           </h2>
         </AnimateInView>
 
-        <div className='grid gap-8 md:grid-cols-3 md:gap-12'>
+        <div className='grid gap-4 md:grid-cols-3'>
           {steps.map((step, i) => (
             <AnimateInView
               key={step.num}
-              delay={i * 150}
+              delay={i * 100}
               animation='fade-up'
-              className='relative flex flex-col items-center text-center'
+              className='bg-card border-border/80 flex flex-col rounded-2xl border p-6'
             >
-              <div className='relative mb-6'>
-                <div className='text-muted-foreground border-border/50 bg-muted/30 flex size-16 items-center justify-center rounded-2xl border transition-colors'>
+              <div className='mb-4 flex items-center justify-between'>
+                <span className='bg-primary/10 text-primary flex size-10 items-center justify-center rounded-xl'>
                   {step.icon}
-                </div>
-                <div className='bg-foreground text-background absolute -top-2 -right-2 flex size-6 items-center justify-center rounded-full text-xs font-bold'>
+                </span>
+                <span className='text-muted-foreground/35 font-mono text-2xl font-bold tracking-tight'>
                   {step.num}
-                </div>
+                </span>
               </div>
-              <h3 className='mb-2 text-base font-semibold'>{step.title}</h3>
-              <p className='text-muted-foreground max-w-[240px] text-sm leading-relaxed'>
+              <h3 className='text-base font-semibold'>{step.title}</h3>
+              <p className='text-muted-foreground mt-2 text-sm leading-relaxed'>
                 {step.desc}
               </p>
             </AnimateInView>
