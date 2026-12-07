@@ -34,6 +34,9 @@ export type RoutePricingLine = {
   description?: string
   billing_mode: RouteBillingMode
   ratio?: number | null
+  original_ratio?: number | null
+  user_ratio?: number | null
+  is_user_discounted?: boolean
   per_request_price?: number | null
   billing_expr?: string
   expression_multiplier?: number | null
@@ -42,6 +45,17 @@ export type RoutePricingLine = {
   is_model_override: boolean
   sort: number
   price_items: RoutePricingPriceItem[]
+}
+
+export type RoutePricingUserLineDiscount = {
+  route_id: string
+  route_name: string
+  ratio: number
+}
+
+export type RoutePricingUserDiscountSummary = {
+  global_ratio?: number | null
+  line_discounts?: RoutePricingUserLineDiscount[]
 }
 
 export type RoutePricingModel = {
@@ -81,6 +95,7 @@ export type RoutePricingData = {
   total_routes: number
   per_request_routes: number
   pricing_version?: string
+  user_discount_summary?: RoutePricingUserDiscountSummary | null
 }
 
 export type RoutePricingApiResponse = {

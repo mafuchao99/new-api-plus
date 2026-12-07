@@ -55,6 +55,7 @@ type logCorrectionPricing struct {
 	NodeName             string   `json:"node_name"`
 	RouteLineBillingMode string   `json:"route_line_billing_mode"`
 	RouteLineRatio       *float64 `json:"route_line_ratio"`
+	UserRouteRatio       *float64 `json:"user_route_ratio"`
 }
 
 type LogCorrectionEntry struct {
@@ -307,6 +308,12 @@ func recalculateTieredLogCorrection(log *model.Log, params LogCorrectionParamete
 	effectiveGroupRatio := *pricing.GroupRatio
 	if pricing.RouteLineBillingMode == "ratio" {
 		effectiveGroupRatio *= *pricing.RouteLineRatio
+	}
+	if pricing.UserRouteRatio != nil {
+		if *pricing.UserRouteRatio < 0 || math.IsNaN(*pricing.UserRouteRatio) || math.IsInf(*pricing.UserRouteRatio, 0) {
+			return 0, "", errors.New("invalid historical user route ratio")
+		}
+		effectiveGroupRatio *= *pricing.UserRouteRatio
 	}
 	if effectiveGroupRatio < 0 || math.IsNaN(effectiveGroupRatio) || math.IsInf(effectiveGroupRatio, 0) {
 		return 0, "", errors.New("invalid historical group ratio")

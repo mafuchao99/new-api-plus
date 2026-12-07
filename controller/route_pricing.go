@@ -49,6 +49,9 @@ type routePricingLineDTO struct {
 	Description          string                     `json:"description"`
 	BillingMode          string                     `json:"billing_mode"`
 	Ratio                *float64                   `json:"ratio,omitempty"`
+	OriginalRatio        *float64                   `json:"original_ratio,omitempty"`
+	UserRatio            *float64                   `json:"user_ratio,omitempty"`
+	IsUserDiscounted     bool                       `json:"is_user_discounted,omitempty"`
 	PerRequestPrice      *float64                   `json:"per_request_price,omitempty"`
 	BillingExpr          string                     `json:"billing_expr,omitempty"`
 	ExpressionMultiplier *float64                   `json:"expression_multiplier,omitempty"`
@@ -57,6 +60,17 @@ type routePricingLineDTO struct {
 	IsModelOverride      bool                       `json:"is_model_override"`
 	Sort                 int                        `json:"sort"`
 	PriceItems           []routePricingPriceItemDTO `json:"price_items"`
+}
+
+type routePricingUserLineDiscountDTO struct {
+	RouteId   string  `json:"route_id"`
+	RouteName string  `json:"route_name"`
+	Ratio     float64 `json:"ratio"`
+}
+
+type routePricingUserDiscountSummaryDTO struct {
+	GlobalRatio   *float64                          `json:"global_ratio,omitempty"`
+	LineDiscounts []routePricingUserLineDiscountDTO `json:"line_discounts,omitempty"`
 }
 
 type routePricingModelDTO struct {
@@ -71,12 +85,13 @@ type routePricingModelDTO struct {
 }
 
 type routePricingResponseDTO struct {
-	Categories       []routePricingCategoryDTO `json:"categories"`
-	Routes           []routePricingRouteDTO    `json:"routes"`
-	Models           []routePricingModelDTO    `json:"models"`
-	TotalRoutes      int                       `json:"total_routes"`
-	PerRequestRoutes int                       `json:"per_request_routes"`
-	PricingVersion   string                    `json:"pricing_version"`
+	Categories          []routePricingCategoryDTO           `json:"categories"`
+	Routes              []routePricingRouteDTO              `json:"routes"`
+	Models              []routePricingModelDTO              `json:"models"`
+	TotalRoutes         int                                 `json:"total_routes"`
+	PerRequestRoutes    int                                 `json:"per_request_routes"`
+	PricingVersion      string                              `json:"pricing_version"`
+	UserDiscountSummary *routePricingUserDiscountSummaryDTO `json:"user_discount_summary,omitempty"`
 }
 
 func GetRoutePricing(c *gin.Context) {
@@ -87,10 +102,26 @@ func GetRoutePricing(c *gin.Context) {
 		return
 	}
 
-	common.ApiSuccess(c, buildRoutePricingResponse(pricings, model.GetVendors(), lines))
+	var userProfile *model.UserRouteRatioProfile
+	if rawUserId, exists := c.Get("id"); exists {
+		if userId, ok := rawUserId.(int); ok && userId > 0 {
+			profile, profileErr := model.GetUserRouteRatioProfile(userId)
+			if profileErr != nil {
+				common.ApiError(c, profileErr)
+				return
+			}
+			userProfile = profile
+		}
+	}
+
+	common.ApiSuccess(c, buildRoutePricingResponseWithUserRatios(pricings, model.GetVendors(), lines, userProfile))
 }
 
 func buildRoutePricingResponse(pricings []model.Pricing, vendors []model.PricingVendor, lines []model.RouteLine) routePricingResponseDTO {
+	return buildRoutePricingResponseWithUserRatios(pricings, vendors, lines, nil)
+}
+
+func buildRoutePricingResponseWithUserRatios(pricings []model.Pricing, vendors []model.PricingVendor, lines []model.RouteLine, userProfile *model.UserRouteRatioProfile) routePricingResponseDTO {
 	vendorById := make(map[int]model.PricingVendor, len(vendors))
 	for _, vendor := range vendors {
 		vendorById[vendor.ID] = vendor
@@ -101,12 +132,16 @@ func buildRoutePricingResponse(pricings []model.Pricing, vendors []model.Pricing
 	routesById := make(map[string]routePricingRouteDTO)
 	routeCountedByCategory := make(map[string]map[string]struct{})
 	perRequestRouteKeys := make(map[string]struct{})
+	discountedLines := make([]routePricingUserLineDiscountDTO, 0)
+	discountedLineSeen := make(map[int]struct{})
+	anyLineUsedGlobalDiscount := false
 
 	for _, line := range lines {
 		if !isPublicRouteLine(line) {
 			continue
 		}
 
+		userFactor, userSource := userProfile.FactorForLine(line.Id)
 		category := routePricingCategoryFromLine(line)
 		lineProducedModel := false
 		for _, pricing := range pricings {
@@ -117,7 +152,7 @@ func buildRoutePricingResponse(pricings []model.Pricing, vendors []model.Pricing
 
 			officialPriceItems := routePricingOfficialPriceItems(pricing)
 			linePrice := findRouteLineModelPrice(line.ModelPrices, pricing.ModelName)
-			lineDTO := routePricingLineToDTO(line, category.Id, pricing, linePrice, officialPriceItems)
+			lineDTO := routePricingLineToDTO(line, category.Id, pricing, linePrice, officialPriceItems, userFactor)
 			if len(lineDTO.PriceItems) == 0 && strings.TrimSpace(lineDTO.BillingExpr) == "" {
 				continue
 			}
@@ -165,6 +200,19 @@ func buildRoutePricingResponse(pricings []model.Pricing, vendors []model.Pricing
 				Description: line.Description,
 				Sort:        line.Sort,
 			}
+			if userSource == model.UserRouteRatioSourceGlobal && userFactor < 1 {
+				anyLineUsedGlobalDiscount = true
+			}
+			if userSource == model.UserRouteRatioSourceLine && userFactor < 1 {
+				if _, seen := discountedLineSeen[line.Id]; !seen {
+					discountedLineSeen[line.Id] = struct{}{}
+					discountedLines = append(discountedLines, routePricingUserLineDiscountDTO{
+						RouteId:   routeId,
+						RouteName: line.Name,
+						Ratio:     userFactor,
+					})
+				}
+			}
 		}
 	}
 
@@ -208,13 +256,29 @@ func buildRoutePricingResponse(pricings []model.Pricing, vendors []model.Pricing
 		return models[i].Id < models[j].Id
 	})
 
+	var discountSummary *routePricingUserDiscountSummaryDTO
+	if userProfile != nil {
+		var globalDiscount *float64
+		if anyLineUsedGlobalDiscount && userProfile.GlobalRatio != nil && *userProfile.GlobalRatio < 1 {
+			val := *userProfile.GlobalRatio
+			globalDiscount = &val
+		}
+		if globalDiscount != nil || len(discountedLines) > 0 {
+			discountSummary = &routePricingUserDiscountSummaryDTO{
+				GlobalRatio:   globalDiscount,
+				LineDiscounts: discountedLines,
+			}
+		}
+	}
+
 	return routePricingResponseDTO{
-		Categories:       categories,
-		Routes:           routes,
-		Models:           models,
-		TotalRoutes:      len(routes),
-		PerRequestRoutes: len(perRequestRouteKeys),
-		PricingVersion:   "route-pricing-v2",
+		Categories:          categories,
+		Routes:              routes,
+		Models:              models,
+		TotalRoutes:         len(routes),
+		PerRequestRoutes:    len(perRequestRouteKeys),
+		PricingVersion:      "route-pricing-v2",
+		UserDiscountSummary: discountSummary,
 	}
 }
 
@@ -296,6 +360,7 @@ func routePricingLineToDTO(
 	pricing model.Pricing,
 	modelPrice *model.RouteLineModelPrice,
 	officialPriceItems []routePricingPriceItemDTO,
+	userFactor float64,
 ) routePricingLineDTO {
 	billingMode := model.RouteLineBillingModeRatio
 	ratio := normalizeDefaultRatio(line.DefaultRatio)
@@ -315,26 +380,35 @@ func routePricingLineToDTO(
 		description = strings.TrimSpace(modelPrice.Description)
 	}
 
+	isDiscounted := userFactor < 1
+	var userRatioPtr *float64
+	if isDiscounted {
+		val := userFactor
+		userRatioPtr = &val
+	}
+
 	lineDTO := routePricingLineDTO{
-		Id:              strconv.Itoa(line.Id),
-		CategoryId:      categoryId,
-		Name:            line.Name,
-		Description:     description,
-		BillingMode:     billingMode,
-		Ratio:           ratio,
-		PerRequestPrice: perRequestPrice,
-		ExpressionLabel: expressionLabel,
-		IsModelOverride: isModelOverride,
-		Sort:            line.Sort,
-		PriceItems:      make([]routePricingPriceItemDTO, 0),
+		Id:               strconv.Itoa(line.Id),
+		CategoryId:       categoryId,
+		Name:             line.Name,
+		Description:      description,
+		BillingMode:      billingMode,
+		UserRatio:        userRatioPtr,
+		IsUserDiscounted: isDiscounted,
+		ExpressionLabel:  expressionLabel,
+		IsModelOverride:  isModelOverride,
+		Sort:             line.Sort,
+		PriceItems:       make([]routePricingPriceItemDTO, 0),
 	}
 	lineDTO.IsDefault = routePricingLineIsDefault(line)
 
 	switch billingMode {
 	case model.RouteLineBillingModePerRequest:
 		if perRequestPrice != nil {
+			effectivePrice := (*perRequestPrice) * userFactor
+			lineDTO.PerRequestPrice = &effectivePrice
 			lineDTO.PriceItems = []routePricingPriceItemDTO{
-				routePricingAmountItem("per_request", "Per request", *perRequestPrice, "request"),
+				routePricingAmountItem("per_request", "Per request", effectivePrice, "request"),
 			}
 		}
 	case model.RouteLineBillingModeExpression:
@@ -342,7 +416,7 @@ func routePricingLineToDTO(
 			lineDTO.BillingExpr = strings.TrimSpace(*modelPrice.PriceExpression)
 		}
 		if lineDTO.BillingExpr != "" {
-			multiplier := 1.0
+			multiplier := userFactor
 			lineDTO.ExpressionMultiplier = &multiplier
 		}
 		label := strings.TrimSpace(expressionLabel)
@@ -356,15 +430,21 @@ func routePricingLineToDTO(
 			TranslateText: label == "Expression pricing",
 		}}
 	default:
-		ratioValue := 1.0
+		baseRatioValue := 1.0
 		if ratio != nil {
-			ratioValue = *ratio
+			baseRatioValue = *ratio
+		}
+		effectiveRatioValue := baseRatioValue * userFactor
+		lineDTO.Ratio = &effectiveRatioValue
+		if isDiscounted {
+			originalVal := baseRatioValue
+			lineDTO.OriginalRatio = &originalVal
 		}
 		if pricing.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(pricing.BillingExpr) != "" {
 			lineDTO.BillingExpr = pricing.BillingExpr
-			lineDTO.ExpressionMultiplier = &ratioValue
+			lineDTO.ExpressionMultiplier = &effectiveRatioValue
 		} else {
-			lineDTO.PriceItems = routePricingRatioPriceItems(pricing, officialPriceItems, ratioValue)
+			lineDTO.PriceItems = routePricingRatioPriceItems(pricing, officialPriceItems, effectiveRatioValue)
 		}
 	}
 

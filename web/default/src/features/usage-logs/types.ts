@@ -115,7 +115,7 @@ export interface LogOtherData {
     quota_saturation?: {
       op: string
       kind: 'overflow' | 'underflow' | 'nan'
-        original: number | string
+      original: number | string
       clamped: number
     }
   }
@@ -165,6 +165,8 @@ export interface LogOtherData {
   route_line_ratio?: number
   route_line_price?: number
   route_line_model_rule?: string
+  user_route_ratio?: number
+  user_route_ratio_source?: string
   cache_ratio?: number
   cache_creation_ratio?: number
   cache_creation_ratio_5m?: number

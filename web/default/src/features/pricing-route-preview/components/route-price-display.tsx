@@ -16,39 +16,67 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { ArrowRight, Sparkles, Star } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
 import { DynamicPricingBreakdown } from '@/features/pricing/components/dynamic-pricing-breakdown'
 import { cn } from '@/lib/utils'
 
-import { formatPriceItemValue } from '../lib/price-format'
+import { formatRatioCompact } from '../lib/model-route-utils'
+import { formatPriceAmount, formatPriceItemValue } from '../lib/price-format'
 import type { RoutePricingLine, RoutePricingPriceItem } from '../types'
 
-function PriceBreakdown(props: {
+function PriceGrid(props: {
   items: RoutePricingPriceItem[]
-  align?: 'left' | 'right'
+  highlighted?: boolean
 }) {
   const { t } = useTranslation()
 
+  let gridColsClass = 'grid-cols-2 sm:grid-cols-4'
+  if (props.items.length === 1) {
+    gridColsClass = 'grid-cols-1'
+  } else if (props.items.length === 2) {
+    gridColsClass = 'grid-cols-2'
+  }
+
   return (
-    <div
-      className={cn(
-        'flex flex-wrap gap-1.5',
-        props.align === 'right' && 'sm:justify-end'
-      )}
-    >
-      {props.items.map((item) => (
-        <div
-          key={`${item.type}-${item.label_key}-${item.text || item.amount || 0}`}
-          className='bg-muted/60 rounded-md px-2 py-1 text-[11px] leading-tight'
-        >
-          <span className='text-muted-foreground'>{t(item.label_key)}</span>
-          <span className='ml-1 font-semibold tabular-nums'>
-            {formatPriceItemValue(item, t)}
-          </span>
-        </div>
-      ))}
+    <div className={cn('grid gap-2', gridColsClass)}>
+      {props.items.map((item) => {
+        const unit = item.unit === 'request' ? t('request') : item.unit
+        return (
+          <div
+            key={`${item.type}-${item.label_key}-${item.text || item.amount || 0}`}
+            className={cn(
+              'min-w-0 rounded-lg border px-3 py-2',
+              props.highlighted
+                ? 'border-emerald-500/25 bg-emerald-500/[0.06]'
+                : 'border-border/50 bg-background/80'
+            )}
+          >
+            <div className='flex items-center justify-between gap-1'>
+              <span className='text-muted-foreground truncate text-[11px]'>
+                {t(item.label_key)}
+              </span>
+              {item.amount != null && unit && (
+                <span className='text-muted-foreground/65 shrink-0 text-[10px]'>
+                  / {unit}
+                </span>
+              )}
+            </div>
+            <div
+              className={cn(
+                'mt-0.5 truncate font-mono text-sm font-semibold tabular-nums',
+                props.highlighted && 'text-emerald-600 dark:text-emerald-400'
+              )}
+            >
+              {item.amount != null
+                ? formatPriceAmount(item.amount)
+                : formatPriceItemValue(item, t)}
+            </div>
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -60,12 +88,10 @@ export function OfficialPricePanel(props: {
   const { t } = useTranslation()
 
   return (
-    <div className='bg-muted/40 rounded-lg p-3'>
-      <div className='mb-2'>
-        <div className='text-muted-foreground text-xs font-medium'>
-          {t('Official base price')}
-        </div>
-        <p className='text-muted-foreground/70 mt-1 text-[11px] leading-relaxed'>
+    <div className='bg-muted/35 border-border/70 rounded-xl border p-3.5'>
+      <div className='mb-2.5 flex flex-wrap items-baseline justify-between gap-2'>
+        <div className='text-xs font-semibold'>{t('Official base price')}</div>
+        <p className='text-muted-foreground text-[11px]'>
           {t('Reference price before route multipliers are applied.')}
         </p>
       </div>
@@ -75,36 +101,10 @@ export function OfficialPricePanel(props: {
           showHeader={false}
         />
       ) : (
-        <div
-          className={cn(
-            'grid gap-2',
-            props.items.length === 1
-              ? 'grid-cols-1'
-              : 'grid-cols-2 sm:grid-cols-4'
-          )}
-        >
-          {props.items.map((item) => (
-            <div
-              key={`${item.type}-${item.label_key}-${item.text || item.amount || 0}`}
-              className='bg-background/70 rounded-md px-3 py-2'
-            >
-              <div className='text-muted-foreground text-xs'>
-                {t(item.label_key)}
-              </div>
-              <div className='mt-1 text-sm font-semibold tabular-nums'>
-                {formatPriceItemValue(item, t)}
-              </div>
-            </div>
-          ))}
-        </div>
+        <PriceGrid items={props.items} />
       )}
     </div>
   )
-}
-
-function formatRatio(value?: number | null) {
-  if (value == null) return '-'
-  return `${value.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}x`
 }
 
 function getBillingModeLabelKey(mode: RoutePricingLine['billing_mode']) {
@@ -115,61 +115,107 @@ function getBillingModeLabelKey(mode: RoutePricingLine['billing_mode']) {
 
 export function RouteLineRow(props: { line: RoutePricingLine }) {
   const { t } = useTranslation()
+  const line = props.line
+  const isDiscounted = Boolean(line.is_user_discounted)
+  const hasExpressionBreakdown = Boolean(line.billing_expr)
+
   const ratioLabel =
-    props.line.billing_mode === 'ratio' ? formatRatio(props.line.ratio) : null
-  const billingLabel = ratioLabel
-    ? `${t('Route multiplier')} ${ratioLabel}`
-    : t(getBillingModeLabelKey(props.line.billing_mode))
-  const routePriceHint = ratioLabel
-    ? t('Route price = official base price x route multiplier.')
-    : t('Charged according to this route rule.')
-  const hasExpressionBreakdown = Boolean(props.line.billing_expr)
+    line.billing_mode === 'ratio' ? formatRatioCompact(line.ratio) : null
 
   return (
-    <div className='border-t px-4 py-4 text-sm'>
-      <div className='flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between'>
-        <div className='min-w-0'>
+    <div
+      className={cn(
+        'border-border/70 flex flex-col gap-3 border-t p-4 text-sm first:border-t-0',
+        isDiscounted && 'bg-emerald-500/[0.025]'
+      )}
+    >
+      {/* Top bar: Line title & badges on left, effective multiplier on right */}
+      <div className='flex flex-wrap items-start justify-between gap-x-4 gap-y-2'>
+        <div className='min-w-0 flex-1'>
           <div className='flex flex-wrap items-center gap-1.5'>
-            <div className='font-medium'>{props.line.name}</div>
-            {props.line.is_default && (
-              <Badge variant='secondary'>{t('Default')}</Badge>
+            <span className='font-semibold'>{line.name}</span>
+            {line.is_default && (
+              <Badge
+                variant='secondary'
+                className='h-5 gap-1 bg-amber-500/12 px-1.5 text-[11px] text-amber-700 dark:text-amber-300'
+              >
+                <Star className='size-3 fill-current' aria-hidden='true' />
+                {t('Default')}
+              </Badge>
             )}
-            {props.line.is_model_override && (
-              <Badge variant='outline'>{t('Model override')}</Badge>
+            {line.is_model_override && (
+              <Badge variant='outline' className='h-5 px-1.5 text-[11px]'>
+                {t('Model override')}
+              </Badge>
             )}
-            <Badge
-              variant={
-                props.line.billing_mode === 'ratio' ? 'default' : 'secondary'
-              }
-              className='tabular-nums'
-            >
-              {billingLabel}
-            </Badge>
+            {isDiscounted && line.user_ratio != null && (
+              <Badge
+                variant='secondary'
+                className='h-5 gap-1 bg-emerald-500/12 px-1.5 font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-300'
+              >
+                <Sparkles className='size-2.5' aria-hidden='true' />
+                {t('Exclusive {{ratio}}', {
+                  ratio: formatRatioCompact(line.user_ratio),
+                })}
+              </Badge>
+            )}
           </div>
-          {props.line.description && (
-            <p className='text-muted-foreground mt-2 max-w-2xl text-xs leading-relaxed'>
-              {props.line.description}
+          {line.description && (
+            <p className='text-muted-foreground mt-1 text-xs leading-relaxed'>
+              {line.description}
             </p>
           )}
         </div>
 
-        <div className='bg-muted/50 rounded-md px-3 py-2 lg:min-w-[240px] lg:text-right'>
-          <div className='text-muted-foreground mb-1 text-xs'>
-            {t('Estimated route price')}
-          </div>
-          {hasExpressionBreakdown ? (
-            <DynamicPricingBreakdown
-              billingExpr={props.line.billing_expr}
-              priceMultiplier={props.line.expression_multiplier ?? 1}
-              showHeader={false}
-            />
+        <div className='shrink-0'>
+          {ratioLabel ? (
+            <div className='bg-muted/50 border-border/60 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs whitespace-nowrap'>
+              <span className='text-muted-foreground'>
+                {t('Effective multiplier')}
+              </span>
+              {isDiscounted && line.original_ratio != null ? (
+                <span className='inline-flex items-center gap-1 font-mono tabular-nums'>
+                  <span className='text-muted-foreground/70 line-through'>
+                    {formatRatioCompact(line.original_ratio)}
+                  </span>
+                  <ArrowRight
+                    className='text-muted-foreground/60 size-3'
+                    aria-hidden='true'
+                  />
+                  <strong className='font-semibold text-emerald-600 dark:text-emerald-400'>
+                    {ratioLabel}
+                  </strong>
+                </span>
+              ) : (
+                <strong className='text-foreground font-mono font-semibold tabular-nums'>
+                  {ratioLabel}
+                </strong>
+              )}
+            </div>
           ) : (
-            <PriceBreakdown items={props.line.price_items} align='right' />
+            <Badge variant='outline' className='h-6 px-2 text-xs'>
+              {t(getBillingModeLabelKey(line.billing_mode))}
+            </Badge>
           )}
-          <p className='text-muted-foreground/60 mt-1.5 text-[11px] leading-relaxed'>
-            {routePriceHint}
-          </p>
         </div>
+      </div>
+
+      {/* Bottom full-width price breakdown aligned with OfficialPricePanel */}
+      <div className='bg-muted/30 border-border/50 rounded-xl border p-3'>
+        <div className='text-muted-foreground mb-2 text-[11px] font-medium'>
+          {isDiscounted
+            ? t('Your discounted price')
+            : t('Estimated route price')}
+        </div>
+        {hasExpressionBreakdown ? (
+          <DynamicPricingBreakdown
+            billingExpr={line.billing_expr}
+            priceMultiplier={line.expression_multiplier ?? 1}
+            showHeader={false}
+          />
+        ) : (
+          <PriceGrid items={line.price_items} highlighted={isDiscounted} />
+        )}
       </div>
     </div>
   )

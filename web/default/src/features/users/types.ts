@@ -30,6 +30,19 @@ export type UserStatus = z.infer<typeof userStatusSchema>
 export const userRoleSchema = z.number()
 export type UserRole = z.infer<typeof userRoleSchema>
 
+export const userRouteRatioOverrideSummarySchema = z.object({
+  route_line_id: z.number(),
+  route_line_name: z.string().optional(),
+  route_line_default_ratio: z.number().optional(),
+  ratio: z.number(),
+})
+
+export const userRouteRatioSummarySchema = z.object({
+  global_ratio: z.number().nullable().optional(),
+  overrides: z.array(userRouteRatioOverrideSummarySchema).optional(),
+  remark: z.string().optional(),
+})
+
 export const userSchema = z.object({
   id: z.number(),
   username: z.string(),
@@ -57,6 +70,7 @@ export const userSchema = z.object({
   last_login_at: z.number().optional(),
   DeletedAt: z.any().nullable().optional(),
   remark: z.string().optional(),
+  route_ratio_summary: userRouteRatioSummarySchema.nullable().optional(),
 })
 export type User = z.infer<typeof userSchema>
 
@@ -94,6 +108,7 @@ export interface SearchUsersParams {
   group?: string
   role?: string
   status?: string
+  route_ratio?: string
   p?: number
   page_size?: number
 }
@@ -129,4 +144,9 @@ export interface ManageUserQuotaPayload {
 // Dialog Types
 // ============================================================================
 
-export type UsersDialogType = 'create' | 'update' | 'delete' | 'api-keys'
+export type UsersDialogType =
+  | 'create'
+  | 'update'
+  | 'delete'
+  | 'api-keys'
+  | 'route-ratios'

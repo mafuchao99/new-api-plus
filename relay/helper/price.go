@@ -48,19 +48,21 @@ const (
 )
 
 type routeLineBillingConfig struct {
-	RouteLineId   int
-	RouteLineName string
-	RouteSlotId   int
-	RouteSlotName string
-	Source        string
-	BillingMode   string
-	Ratio         float64
-	Price         float64
-	Expression    string
-	ModelRule     string
+	RouteLineId      int
+	RouteLineName    string
+	RouteSlotId      int
+	RouteSlotName    string
+	Source           string
+	BillingMode      string
+	Ratio            float64
+	Price            float64
+	Expression       string
+	ModelRule        string
+	UserFactor       float64
+	UserFactorSource string
 }
 
-func resolveRouteLineBillingConfig(c *gin.Context, modelName string) (*routeLineBillingConfig, error) {
+func resolveRouteLineBillingConfig(c *gin.Context, userId int, modelName string) (*routeLineBillingConfig, error) {
 	routeLineId := common.GetContextKeyInt(c, constant.ContextKeyRouteLineId)
 	if routeLineId <= 0 {
 		return nil, nil
@@ -82,15 +84,22 @@ func resolveRouteLineBillingConfig(c *gin.Context, modelName string) (*routeLine
 		return nil, fmt.Errorf("线路 %s 默认倍率不能小于 0", line.Name)
 	}
 
+	userFactor, userFactorSource, err := model.ResolveUserRouteLineFactor(userId, line.Id)
+	if err != nil {
+		return nil, fmt.Errorf("获取用户线路倍率失败: %w", err)
+	}
+
 	cfg := &routeLineBillingConfig{
-		RouteLineId:   line.Id,
-		RouteLineName: line.Name,
-		RouteSlotId:   common.GetContextKeyInt(c, constant.ContextKeyRouteSlotId),
-		RouteSlotName: common.GetContextKeyString(c, constant.ContextKeyRouteSlotName),
-		Source:        common.GetContextKeyString(c, constant.ContextKeyRouteLineSource),
-		BillingMode:   model.RouteLineBillingModeRatio,
-		Ratio:         defaultRatio,
-		ModelRule:     routeLineModelRuleLineDefault,
+		RouteLineId:      line.Id,
+		RouteLineName:    line.Name,
+		RouteSlotId:      common.GetContextKeyInt(c, constant.ContextKeyRouteSlotId),
+		RouteSlotName:    common.GetContextKeyString(c, constant.ContextKeyRouteSlotName),
+		Source:           common.GetContextKeyString(c, constant.ContextKeyRouteLineSource),
+		BillingMode:      model.RouteLineBillingModeRatio,
+		Ratio:            defaultRatio,
+		ModelRule:        routeLineModelRuleLineDefault,
+		UserFactor:       userFactor,
+		UserFactorSource: userFactorSource,
 	}
 
 	price, err := model.GetEnabledRouteLineModelPrice(line.Id, modelName)
@@ -144,6 +153,10 @@ func applyRouteLineBillingConfig(priceData *types.PriceData, cfg *routeLineBilli
 	if cfg.BillingMode == model.RouteLineBillingModePerRequest {
 		priceData.RouteLinePrice = cfg.Price
 	}
+	if cfg.UserFactorSource != "" {
+		priceData.UserRouteRatio = cfg.UserFactor
+		priceData.UserRouteRatioSource = cfg.UserFactorSource
+	}
 }
 
 // HandleGroupRatio checks for "auto_group" in the context and updates the group ratio and relayInfo.UsingGroup if present
@@ -179,7 +192,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	modelPrice, usePrice := ratio_setting.GetModelPrice(info.OriginModelName, false)
 
 	groupRatioInfo := HandleGroupRatio(c, info)
-	routeLineBilling, err := resolveRouteLineBillingConfig(c, info.OriginModelName)
+	routeLineBilling, err := resolveRouteLineBillingConfig(c, info.UserId, info.OriginModelName)
 	if err != nil {
 		return types.PriceData{}, err
 	}
@@ -188,20 +201,21 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		return modelPriceHelperTiered(c, info, promptTokens, meta, groupRatioInfo, routeLineBilling, routeLineBilling.Expression)
 	}
 	if routeLineBilling != nil && routeLineBilling.BillingMode == model.RouteLineBillingModePerRequest {
-		preConsumedQuota, err := common.QuotaFromFloatStrict(routeLineBilling.Price * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
+		effectivePrice := routeLineBilling.Price * routeLineBilling.UserFactor
+		preConsumedQuota, err := common.QuotaFromFloatStrict(effectivePrice * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
 		if err != nil {
 			return types.PriceData{}, err
 		}
 		freeModel := false
 		if !operation_setting.GetQuotaSetting().EnableFreeModelPreConsume {
-			if groupRatioInfo.GroupRatio == 0 || routeLineBilling.Price == 0 {
+			if groupRatioInfo.GroupRatio == 0 || effectivePrice == 0 {
 				preConsumedQuota = 0
 				freeModel = true
 			}
 		}
 		priceData := types.PriceData{
 			FreeModel:         freeModel,
-			ModelPrice:        routeLineBilling.Price,
+			ModelPrice:        effectivePrice,
 			GroupRatioInfo:    groupRatioInfo,
 			UsePrice:          true,
 			QuotaToPreConsume: preConsumedQuota,
@@ -231,7 +245,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	var freeModel bool
 	routeRatio := 1.0
 	if routeLineBilling != nil && routeLineBilling.BillingMode == model.RouteLineBillingModeRatio {
-		routeRatio = routeLineBilling.Ratio
+		routeRatio = routeLineBilling.Ratio * routeLineBilling.UserFactor
 	}
 	if !usePrice {
 		preConsumedTokens := common.Max(promptTokens, common.PreConsumedQuota)
@@ -323,7 +337,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 // ModelPriceHelperPerCall 按次/按量计费的 PriceHelper (MJ、Task)
 func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (types.PriceData, error) {
 	groupRatioInfo := HandleGroupRatio(c, info)
-	routeLineBilling, err := resolveRouteLineBillingConfig(c, info.OriginModelName)
+	routeLineBilling, err := resolveRouteLineBillingConfig(c, info.UserId, info.OriginModelName)
 	if err != nil {
 		return types.PriceData{}, err
 	}
@@ -358,9 +372,9 @@ func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (types
 	if routeLineBilling != nil {
 		switch routeLineBilling.BillingMode {
 		case model.RouteLineBillingModeRatio:
-			routeRatio = routeLineBilling.Ratio
+			routeRatio = routeLineBilling.Ratio * routeLineBilling.UserFactor
 		case model.RouteLineBillingModePerRequest:
-			modelPrice = routeLineBilling.Price
+			modelPrice = routeLineBilling.Price * routeLineBilling.UserFactor
 			modelRatio = 0
 			usePrice = true
 		}
@@ -459,6 +473,9 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptT
 		// 线路默认倍率是模型价格体系的一层倍率。表达式结算会在后扣时重跑，
 		// 所以必须写进冻结快照，避免预扣使用线路倍率、后扣又丢失线路倍率。
 		effectiveGroupRatio = effectiveGroupRatio * routeLineBilling.Ratio
+	}
+	if routeLineBilling != nil && routeLineBilling.UserFactorSource != "" {
+		effectiveGroupRatio = effectiveGroupRatio * routeLineBilling.UserFactor
 	}
 	preConsumedQuota, err := billingexpr.QuotaRoundStrict(quotaBeforeGroup * effectiveGroupRatio)
 	if err != nil {

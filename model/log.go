@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -104,6 +105,20 @@ func formatUserLogs(logs []*Log, startIdx int) {
 			// delete(otherMap, "reject_reason")
 			delete(otherMap, "stream_status")
 			delete(otherMap, "request_body")
+			// Never expose route markup (>= 1) separately to end users; merge into effective route rate.
+			if userRouteRatio, ok := otherMap["user_route_ratio"].(float64); ok && userRouteRatio >= 1 {
+				if mode, _ := otherMap["route_line_billing_mode"].(string); mode == RouteLineBillingModeRatio {
+					if baseRatio, ok := otherMap["route_line_ratio"].(float64); ok {
+						otherMap["route_line_ratio"] = math.Round(baseRatio*userRouteRatio*1e6) / 1e6
+					}
+				} else if mode == RouteLineBillingModePerRequest {
+					if basePrice, ok := otherMap["route_line_price"].(float64); ok {
+						otherMap["route_line_price"] = math.Round(basePrice*userRouteRatio*1e6) / 1e6
+					}
+				}
+				delete(otherMap, "user_route_ratio")
+				delete(otherMap, "user_route_ratio_source")
+			}
 		}
 		logs[i].Other = common.MapToJsonStr(otherMap)
 	}

@@ -254,14 +254,23 @@ function BillingBreakdown(props: {
     })
   }
 
+  const userRouteRatio = other.user_route_ratio
+  const hasUserRouteRatio =
+    userRouteRatio != null && Number.isFinite(userRouteRatio)
+  const shouldMergeUserMarkup =
+    !isAdmin && hasUserRouteRatio && userRouteRatio >= 1
+
   if (
     other.route_line_billing_mode === 'ratio' &&
     other.route_line_ratio != null &&
     Number.isFinite(other.route_line_ratio)
   ) {
+    const displayedRatio = shouldMergeUserMarkup
+      ? other.route_line_ratio * userRouteRatio
+      : other.route_line_ratio
     rows.push({
       label: t('Route Line Ratio'),
-      value: `${formatRatio(other.route_line_ratio)}x`,
+      value: `${formatRatio(displayedRatio)}x`,
     })
   }
 
@@ -270,10 +279,33 @@ function BillingBreakdown(props: {
     other.route_line_price != null &&
     Number.isFinite(other.route_line_price)
   ) {
+    const displayedPrice = shouldMergeUserMarkup
+      ? other.route_line_price * userRouteRatio
+      : other.route_line_price
     rows.push({
       label: t('Route Line Price'),
-      value: fmtPrice(other.route_line_price),
+      value: fmtPrice(displayedPrice),
     })
+  }
+
+  if (hasUserRouteRatio) {
+    if (isAdmin) {
+      let sourceLabel = ''
+      if (other.user_route_ratio_source === 'line') {
+        sourceLabel = ` (${t('Line override')})`
+      } else if (other.user_route_ratio_source === 'global') {
+        sourceLabel = ` (${t('All routes')})`
+      }
+      rows.push({
+        label: t('User Route Ratio'),
+        value: `${formatRatio(userRouteRatio)}x${sourceLabel}`,
+      })
+    } else if (userRouteRatio < 1) {
+      rows.push({
+        label: t('Exclusive Route Discount'),
+        value: `${formatRatio(userRouteRatio)}x`,
+      })
+    }
   }
 
   if (!isTieredExpr && hasAnyCacheTokens(other)) {

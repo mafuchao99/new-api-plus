@@ -18,16 +18,18 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
-import { useMediaQuery } from '@/hooks'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { useTableUrlState } from '@/hooks/use-table-url-state'
+
 import {
   DISABLED_ROW_DESKTOP,
   DISABLED_ROW_MOBILE,
   DataTablePage,
   useDataTable,
 } from '@/components/data-table'
+import { useMediaQuery } from '@/hooks'
+import { useTableUrlState } from '@/hooks/use-table-url-state'
+
 import { getUsers, searchUsers } from '../api'
 import {
   USER_STATUS,
@@ -35,6 +37,7 @@ import {
   getUserRoleOptions,
   isUserDeleted,
 } from '../constants'
+import type { UserRouteRatioFilterValue } from '../route-ratios/types'
 import type { User } from '../types'
 import { DataTableBulkActions } from './data-table-bulk-actions'
 import { useUsersColumns } from './users-columns'
@@ -69,6 +72,7 @@ export function UsersTable() {
       { columnId: 'status', searchKey: 'status', type: 'array' },
       { columnId: 'role', searchKey: 'role', type: 'array' },
       { columnId: 'group', searchKey: 'group', type: 'string' },
+      { columnId: 'route_ratios', searchKey: 'route_ratio', type: 'array' },
     ],
   })
   const statusFilter =
@@ -82,6 +86,10 @@ export function UsersTable() {
   const groupFilter =
     (columnFilters.find((filter) => filter.id === 'group')?.value as string) ??
     ''
+  const routeRatioFilter =
+    (columnFilters.find((filter) => filter.id === 'route_ratios')?.value as
+      | UserRouteRatioFilterValue[]
+      | undefined) ?? []
 
   // Fetch data with React Query
   const { data, isLoading, isFetching } = useQuery({
@@ -93,12 +101,16 @@ export function UsersTable() {
       statusFilter,
       roleFilter,
       groupFilter,
+      routeRatioFilter,
       refreshTrigger,
     ],
     queryFn: async () => {
       const hasFilter = globalFilter?.trim()
       const hasColumnFilter =
-        statusFilter.length > 0 || roleFilter.length > 0 || Boolean(groupFilter)
+        statusFilter.length > 0 ||
+        roleFilter.length > 0 ||
+        Boolean(groupFilter) ||
+        routeRatioFilter.length > 0
       const params = {
         p: pagination.pageIndex + 1,
         page_size: pagination.pageSize,
@@ -112,6 +124,7 @@ export function UsersTable() {
               status: statusFilter[0] ?? '',
               role: roleFilter[0] ?? '',
               group: groupFilter,
+              route_ratio: routeRatioFilter[0] ?? '',
             })
           : await getUsers(params)
 
@@ -130,10 +143,8 @@ export function UsersTable() {
     placeholderData: (previousData) => previousData,
   })
 
-  const users = data?.items || []
-
   const { table } = useDataTable({
-    data: users,
+    data: data?.items ?? [],
     columns,
     enableRowSelection: true,
     columnFilters,
@@ -188,15 +199,35 @@ export function UsersTable() {
             options: getUserRoleOptions(t),
             singleSelect: true,
           },
+          {
+            columnId: 'route_ratios',
+            title: t('Route Ratios'),
+            options: [
+              {
+                label: t('Custom ratio configured'),
+                value: 'configured',
+              },
+              {
+                label: t('Has all-routes ratio'),
+                value: 'global',
+              },
+              {
+                label: t('Has per-line override'),
+                value: 'line_override',
+              },
+              {
+                label: t('System default'),
+                value: 'default',
+              },
+            ],
+            singleSelect: true,
+          },
         ],
       }}
-      getRowClassName={(row, { isMobile }) =>
-        isDisabledUserRow(row.original)
-          ? isMobile
-            ? DISABLED_ROW_MOBILE
-            : DISABLED_ROW_DESKTOP
-          : undefined
-      }
+      getRowClassName={(row, { isMobile }) => {
+        if (!isDisabledUserRow(row.original)) return undefined
+        return isMobile ? DISABLED_ROW_MOBILE : DISABLED_ROW_DESKTOP
+      }}
       bulkActions={<DataTableBulkActions table={table} />}
     />
   )

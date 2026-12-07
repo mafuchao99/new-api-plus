@@ -17,13 +17,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useTranslation } from 'react-i18next'
+
 import { SectionPageLayout } from '@/components/layout'
 import { ApiKeysRouteSwitchDialog } from '@/features/keys/components/api-keys-route-switch-dialog'
+
 import { UsersDeleteDialog } from './components/users-delete-dialog'
 import { UsersMutateDrawer } from './components/users-mutate-drawer'
 import { UsersPrimaryButtons } from './components/users-primary-buttons'
 import { UsersProvider, useUsers } from './components/users-provider'
 import { UsersTable } from './components/users-table'
+import { UserRouteRatiosDrawer } from './route-ratios/user-route-ratios-drawer'
 
 function UsersContent() {
   const { t } = useTranslation()
@@ -51,6 +54,11 @@ function UsersContent() {
         open={open === 'api-keys'}
         onOpenChange={(isOpen) => !isOpen && setOpen(null)}
         user={open === 'api-keys' ? currentRow : null}
+      />
+      <UserRouteRatiosDrawer
+        open={open === 'route-ratios'}
+        onOpenChange={(isOpen) => !isOpen && setOpen(null)}
+        user={open === 'route-ratios' ? currentRow : null}
       />
     </>
   )

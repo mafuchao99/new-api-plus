@@ -52,6 +52,7 @@ func TestRouteSwitchPreservesBillingOutsideTriggeredSlot(t *testing.T) {
 	require.NoError(t, model.DB.AutoMigrate(
 		&model.User{}, &model.Token{}, &model.Channel{}, &model.Log{},
 		&model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineModelPrice{}, &model.ChannelRouteBinding{},
+		&model.UserRouteRatio{}, &model.UserRouteRatioMeta{},
 		&model.ApiKeyRouteOverride{}, &model.RouteSwitchRule{}, &model.RouteSwitchRecord{}, &model.RouteSwitchOverride{},
 	))
 	service.InvalidateRouteSwitchRules()

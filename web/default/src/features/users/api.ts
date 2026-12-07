@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
+
 import type {
   User,
   GetUsersParams,
@@ -54,6 +55,7 @@ export async function searchUsers(
     group = '',
     role = '',
     status = '',
+    route_ratio = '',
     p = 1,
     page_size = 10,
   } = params
@@ -62,6 +64,7 @@ export async function searchUsers(
   queryParams.set('group', group)
   if (role) queryParams.set('role', role)
   if (status) queryParams.set('status', status)
+  if (route_ratio) queryParams.set('route_ratio', route_ratio)
   queryParams.set('p', String(p))
   queryParams.set('page_size', String(page_size))
   const res = await api.get(`/api/user/search?${queryParams.toString()}`)

@@ -232,6 +232,10 @@ func appendRouteLinePriceData(priceData types.PriceData, other map[string]interf
 	if priceData.RouteLineBillingMode == "per_request" {
 		other["route_line_price"] = priceData.RouteLinePrice
 	}
+	if priceData.UserRouteRatioSource != "" {
+		other["user_route_ratio"] = priceData.UserRouteRatio
+		other["user_route_ratio_source"] = priceData.UserRouteRatioSource
+	}
 }
 
 func appendRequestConversionChain(relayInfo *relaycommon.RelayInfo, other map[string]interface{}) {

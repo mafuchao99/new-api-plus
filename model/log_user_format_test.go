@@ -40,3 +40,29 @@ func TestFormatUserLogsHidesSensitiveRelayContent(t *testing.T) {
 	assert.Equal(t, "User login succeeded", logs[2].Content)
 	assert.Equal(t, 13, logs[2].Id)
 }
+
+func TestFormatUserLogsSanitizesUserRouteMarkupAndPreservesDiscount(t *testing.T) {
+	logs := []*Log{
+		{
+			Type:  LogTypeConsume,
+			Other: `{"route_line_billing_mode":"ratio","route_line_ratio":0.5,"user_route_ratio":1.2,"user_route_ratio_source":"global"}`,
+		},
+		{
+			Type:  LogTypeConsume,
+			Other: `{"route_line_billing_mode":"per_request","route_line_price":0.05,"user_route_ratio":1.5,"user_route_ratio_source":"line"}`,
+		},
+		{
+			Type:  LogTypeConsume,
+			Other: `{"route_line_billing_mode":"ratio","route_line_ratio":0.5,"user_route_ratio":0.6,"user_route_ratio_source":"line"}`,
+		},
+	}
+
+	formatUserLogs(logs, 0)
+
+	// Ratio markup merged into route_line_ratio (0.5 * 1.2 = 0.6) and user_route_ratio fields stripped
+	assert.JSONEq(t, `{"route_line_billing_mode":"ratio","route_line_ratio":0.6}`, logs[0].Other)
+	// Per-request markup merged into route_line_price (0.05 * 1.5 = 0.075) and user_route_ratio fields stripped
+	assert.JSONEq(t, `{"route_line_billing_mode":"per_request","route_line_price":0.075}`, logs[1].Other)
+	// Discount (< 1) preserved for friendly display
+	assert.JSONEq(t, `{"route_line_billing_mode":"ratio","route_line_ratio":0.5,"user_route_ratio":0.6,"user_route_ratio_source":"line"}`, logs[2].Other)
+}

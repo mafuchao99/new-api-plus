@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { RoutePricingModel, RoutePricingPriceItem } from '../types'
+import type {
+  RoutePricingLine,
+  RoutePricingModel,
+  RoutePricingPriceItem,
+} from '../types'
 
 export function getLowestLineRatio(model: RoutePricingModel) {
   const ratios = model.lines
@@ -46,4 +50,43 @@ export function getOfficialPriceItem(
   type: string
 ): RoutePricingPriceItem | undefined {
   return model.official_price_items.find((item) => item.type === type)
+}
+
+export function getEffectivePriceItem(
+  line: RoutePricingLine | null,
+  type: string
+): RoutePricingPriceItem | undefined {
+  return line?.price_items.find((item) => item.type === type)
+}
+
+export function pickFeaturedLine(
+  model: RoutePricingModel,
+  activeRouteId: string
+): RoutePricingLine | null {
+  if (model.lines.length === 0) return null
+  if (activeRouteId !== 'all') {
+    const exact = model.lines.find((line) => line.id === activeRouteId)
+    if (exact) return exact
+  }
+  const scored = [...model.lines].sort((a, b) => {
+    const aScore =
+      a.ratio ??
+      a.per_request_price ??
+      a.expression_multiplier ??
+      Number.MAX_VALUE
+    const bScore =
+      b.ratio ??
+      b.per_request_price ??
+      b.expression_multiplier ??
+      Number.MAX_VALUE
+    if (aScore !== bScore) return aScore - bScore
+    if (a.is_default !== b.is_default) return a.is_default ? -1 : 1
+    return a.sort - b.sort
+  })
+  return scored[0] ?? model.lines[0]
+}
+
+export function formatRatioCompact(value?: number | null): string {
+  if (value == null) return '-'
+  return `${value.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')}x`
 }
