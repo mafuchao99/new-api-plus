@@ -1,10 +1,12 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -72,20 +74,19 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 		clearRouteLineContext(param.Ctx)
 		return nil, nil, false, err
 	}
-	if len(selections) == 0 {
-		clearRouteLineContext(param.Ctx)
-		return nil, nil, false, nil
-	}
 
 	routeLineIds := make([]int, 0, len(selections))
 	for _, selection := range selections {
 		routeLineIds = append(routeLineIds, selection.Line.Id)
 	}
 
-	bindings, err := model.ListEnabledRouteLineBindings(routeLineIds)
-	if err != nil {
-		clearRouteLineContext(param.Ctx)
-		return nil, nil, false, err
+	var bindings []model.ChannelRouteBinding
+	if len(routeLineIds) > 0 {
+		bindings, err = model.ListEnabledRouteLineBindings(routeLineIds)
+		if err != nil {
+			clearRouteLineContext(param.Ctx)
+			return nil, nil, false, err
+		}
 	}
 
 	bindingsByLine := make(map[int][]model.ChannelRouteBinding, len(routeLineIds))
@@ -145,6 +146,16 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 					break
 				}
 			}
+			// If a locked token's original source line was cleaned up (bindings/prices
+			// removed or cleared as slot default), keep the lock effective using the
+			// slot's and locked target line's own model ownership.
+			if automatic == nil && failedSelection == nil {
+				automatic, bindings, err = resolveLockedRouteSwitchFallback(param, tokenId)
+				if err != nil {
+					clearRouteLineContext(param.Ctx)
+					return nil, nil, true, err
+				}
+			}
 		}
 		if automatic == nil {
 			clearRouteLineContext(param.Ctx)
@@ -186,6 +197,82 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 		param.Ctx.Set(routeSwitchRequestSelectionKey, *automatic)
 	}
 	return channel, &selected.selection, true, nil
+}
+
+func resolveLockedRouteSwitchFallback(param *RetryParam, tokenId int) (*routeSwitchRequestSelection, []model.ChannelRouteBinding, error) {
+	locks, err := model.ListActiveRouteSwitchLocks([]int{tokenId})
+	if err != nil {
+		return nil, nil, fmt.Errorf("读取令牌线路锁定状态失败: %w", err)
+	}
+	if len(locks) == 0 {
+		return nil, nil, nil
+	}
+
+	slotIds := make([]int, 0, len(locks))
+	seenSlotIds := make(map[int]struct{}, len(locks))
+	for _, lock := range locks {
+		if lock.RouteSlotId <= 0 {
+			continue
+		}
+		if _, ok := seenSlotIds[lock.RouteSlotId]; ok {
+			continue
+		}
+		seenSlotIds[lock.RouteSlotId] = struct{}{}
+		slotIds = append(slotIds, lock.RouteSlotId)
+	}
+	slotClaims, err := routeSlotModelClaims(slotIds, param.ModelName, param.RequestPath)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	ctx, cancel := context.WithTimeout(param.Ctx.Request.Context(), 300*time.Millisecond)
+	defer cancel()
+	now := common.GetTimestamp()
+
+	for _, lock := range locks {
+		override, err := model.GetActiveRouteSwitchOverride(ctx, tokenId, lock.RouteSlotId, now)
+		if err != nil {
+			return nil, nil, fmt.Errorf("读取令牌线路切换状态失败: %w", err)
+		}
+		if override == nil || !override.LockOnSwitch {
+			continue
+		}
+		targetLine, err := model.GetRouteSwitchTarget(ctx, override.TargetLineId)
+		if err != nil {
+			if slotClaims[override.RouteSlotId] {
+				return nil, nil, errors.New("锁定线路暂无可用渠道，请联系管理员")
+			}
+			continue
+		}
+		if targetLine.Slot == nil || !targetLine.Slot.Enabled || targetLine.Slot.Id != override.RouteSlotId {
+			if slotClaims[override.RouteSlotId] {
+				return nil, nil, errors.New("锁定线路暂无可用渠道，请联系管理员")
+			}
+			continue
+		}
+		claimsModel := slotClaims[override.RouteSlotId] ||
+			routeLineBindingsClaimModel(targetLine.Bindings, param.ModelName, param.RequestPath) ||
+			routeLineModelPricesClaimModel(targetLine.ModelPrices, param.ModelName)
+		if !claimsModel {
+			continue
+		}
+		var candidates []model.ChannelRouteBinding
+		if targetLine.Enabled {
+			candidates = routeSwitchTargetBindings(targetLine.Bindings, override.ChannelId, param.ModelName, param.RequestPath)
+		}
+		if len(candidates) == 0 {
+			return nil, nil, errors.New("锁定线路暂无可用渠道，请联系管理员")
+		}
+		return &routeSwitchRequestSelection{
+			selection: model.EffectiveRouteLineSelection{
+				Slot:   *targetLine.Slot,
+				Line:   *targetLine,
+				Source: model.RouteLineSourceAutomatic,
+			},
+			sourceChannelId: override.ChannelId,
+		}, candidates, nil
+	}
+	return nil, nil, nil
 }
 
 func filterRouteLineBindings(bindings []model.ChannelRouteBinding, modelName string, requestPath string) []model.ChannelRouteBinding {

@@ -23,6 +23,7 @@ import {
   parseTiersFromExpr,
   type ParsedTier,
 } from '@/features/pricing/lib/billing-expr'
+
 import type { UsageLog } from '../data/schema'
 import type { LogOtherData } from '../types'
 
@@ -194,7 +195,7 @@ export function decodeBillingExprB64(exprB64: string | undefined): string {
 
     return decodeURIComponent(
       Array.prototype.map
-        .call(bytes, (byte: number) => '%' + byte.toString(16).padStart(2, '0'))
+        .call(bytes, (byte: number) => `%${byte.toString(16).padStart(2, '0')}`)
         .join('')
     )
   } catch {
@@ -260,6 +261,12 @@ export function getTieredBillingSummary(
   if (!tier) return null
 
   const cacheTokensPresent = hasAnyCacheTokens(other)
+  const exprMultiplier =
+    typeof other.route_line_expression_multiplier === 'number' &&
+    Number.isFinite(other.route_line_expression_multiplier) &&
+    other.route_line_expression_multiplier >= 0
+      ? other.route_line_expression_multiplier
+      : 1
 
   const priceEntries: TieredBillingSummary['priceEntries'] = []
   for (const v of BILLING_PRICING_VARS) {
@@ -271,7 +278,7 @@ export function getTieredBillingSummary(
       priceEntries.push({
         field: v.field,
         shortLabel: v.shortLabel,
-        price,
+        price: Math.round(price * exprMultiplier * 1e6) / 1e6,
       })
     }
   }

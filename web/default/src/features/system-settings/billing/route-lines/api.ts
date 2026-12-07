@@ -197,6 +197,21 @@ export async function updateRouteSlot(id: number, payload: RouteSlotPayload) {
   return res.data.data
 }
 
+export async function setRouteSlotDefaultLine(
+  slotId: number,
+  defaultRouteLineId: number | null
+) {
+  const res = await api.patch<RouteSlotResponse>(
+    `/api/route-lines/slots/${slotId}/default-route-line`,
+    { default_route_line_id: defaultRouteLineId },
+    silentConfig
+  )
+  if (!res.data?.success) {
+    throw new Error(res.data?.message || 'Request failed')
+  }
+  return res.data.data
+}
+
 export async function createRouteLine(payload: RouteLinePayload) {
   const res = await api.post<RouteLineResponse>(
     '/api/route-lines/',
@@ -213,6 +228,18 @@ export async function updateRouteLine(id: number, payload: RouteLinePayload) {
   const res = await api.put<RouteLineResponse>(
     `/api/route-lines/${id}`,
     payload,
+    silentConfig
+  )
+  if (!res.data?.success) {
+    throw new Error(res.data?.message || 'Request failed')
+  }
+  return res.data.data
+}
+
+export async function setRouteLineEnabled(id: number, enabled: boolean) {
+  const res = await api.patch<RouteLineResponse>(
+    `/api/route-lines/${id}/enabled`,
+    { enabled },
     silentConfig
   )
   if (!res.data?.success) {

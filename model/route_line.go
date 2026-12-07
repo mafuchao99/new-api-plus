@@ -317,6 +317,10 @@ func UpdateRouteSlot(slot *RouteSlot) error {
 	return DB.Save(slot).Error
 }
 
+func SetRouteSlotDefaultLine(slotId int, defaultRouteLineId *int) error {
+	return DB.Model(&RouteSlot{}).Where("id = ?", slotId).Update("default_route_line_id", defaultRouteLineId).Error
+}
+
 func CreateRouteLine(line *RouteLine) error {
 	return DB.Create(line).Error
 }
@@ -325,6 +329,10 @@ func GetRouteLineById(id int) (*RouteLine, error) {
 	line := &RouteLine{}
 	err := DB.First(line, "id = ?", id).Error
 	return line, err
+}
+
+func SetRouteLineEnabled(id int, enabled bool) error {
+	return DB.Model(&RouteLine{}).Where("id = ?", id).Update("enabled", enabled).Error
 }
 
 func UpdateRouteLine(line *RouteLine) error {

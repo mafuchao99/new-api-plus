@@ -140,6 +140,7 @@ func GetRouteSwitchOptions(ctx context.Context) (RouteSwitchOptions, error) {
 func GetRouteSwitchTarget(ctx context.Context, id int) (*RouteLine, error) {
 	var line RouteLine
 	err := DB.WithContext(ctx).Preload("Slot").
+		Preload("ModelPrices", "enabled = ?", true).
 		Preload("Bindings", func(db *gorm.DB) *gorm.DB {
 			return db.Where("enabled = ?", true).Order("priority DESC, id")
 		}).

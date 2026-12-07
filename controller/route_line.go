@@ -234,6 +234,39 @@ func UpdateRouteSlot(c *gin.Context) {
 	common.ApiSuccess(c, routeSlotToDTO(*slot))
 }
 
+func SetRouteSlotDefaultLine(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("slot_id"))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	var req struct {
+		DefaultRouteLineId *int `json:"default_route_line_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	slot, err := model.GetRouteSlotById(id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	defaultRouteLineId := normalizeOptionalPositiveId(req.DefaultRouteLineId)
+	if !validateSlotDefaultRouteLine(c, slot.Id, defaultRouteLineId) {
+		return
+	}
+	if err := model.SetRouteSlotDefaultLine(slot.Id, defaultRouteLineId); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	slot.DefaultRouteLineId = defaultRouteLineId
+	common.ApiSuccess(c, routeSlotToDTO(*slot))
+}
+
 func CreateRouteLine(c *gin.Context) {
 	req := createRouteLineRequest{}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -336,6 +369,38 @@ func UpdateRouteLine(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	common.ApiSuccess(c, routeLineToDTO(*line))
+}
+
+func SetRouteLineEnabled(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if req.Enabled == nil {
+		common.ApiErrorMsg(c, "enabled is required")
+		return
+	}
+
+	line, err := model.GetRouteLineById(id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.SetRouteLineEnabled(line.Id, *req.Enabled); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	line.Enabled = *req.Enabled
 	common.ApiSuccess(c, routeLineToDTO(*line))
 }
 

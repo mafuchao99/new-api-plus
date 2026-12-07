@@ -55,6 +55,10 @@ func TestFormatUserLogsSanitizesUserRouteMarkupAndPreservesDiscount(t *testing.T
 			Type:  LogTypeConsume,
 			Other: `{"route_line_billing_mode":"ratio","route_line_ratio":0.5,"user_route_ratio":0.6,"user_route_ratio_source":"line"}`,
 		},
+		{
+			Type:  LogTypeConsume,
+			Other: `{"billing_mode":"tiered_expr","route_line_billing_mode":"expression","user_route_ratio":1.5,"user_route_ratio_source":"line"}`,
+		},
 	}
 
 	formatUserLogs(logs, 0)
@@ -65,4 +69,6 @@ func TestFormatUserLogsSanitizesUserRouteMarkupAndPreservesDiscount(t *testing.T
 	assert.JSONEq(t, `{"route_line_billing_mode":"per_request","route_line_price":0.075}`, logs[1].Other)
 	// Discount (< 1) preserved for friendly display
 	assert.JSONEq(t, `{"route_line_billing_mode":"ratio","route_line_ratio":0.5,"user_route_ratio":0.6,"user_route_ratio_source":"line"}`, logs[2].Other)
+	// Expression markup merged into route_line_expression_multiplier and user_route_ratio fields stripped
+	assert.JSONEq(t, `{"billing_mode":"tiered_expr","route_line_billing_mode":"expression","route_line_expression_multiplier":1.5}`, logs[3].Other)
 }

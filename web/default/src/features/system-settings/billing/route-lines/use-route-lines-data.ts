@@ -32,6 +32,8 @@ import {
   getApiErrorMessage,
   saveBinding,
   saveModelPrice,
+  setRouteLineEnabled,
+  setRouteSlotDefaultLine,
   updateRouteLine,
   updateRouteSlot,
 } from './api'
@@ -110,6 +112,35 @@ export function useRouteLinesData(options: { channelsEnabled: boolean }) {
   const updateLineMutation = useMutation({
     mutationFn: ({ id, payload }: { id: number; payload: RouteLinePayload }) =>
       updateRouteLine(id, payload),
+    onSuccess: async () => {
+      toast.success(t('Route line updated successfully'))
+      await invalidateSlotsAndLines()
+    },
+    onError: (err: unknown) => {
+      toast.error(getApiErrorMessage(err, t('Failed to update route line')))
+    },
+  })
+
+  const setSlotDefaultLineMutation = useMutation({
+    mutationFn: ({
+      slotId,
+      defaultRouteLineId,
+    }: {
+      slotId: number
+      defaultRouteLineId: number | null
+    }) => setRouteSlotDefaultLine(slotId, defaultRouteLineId),
+    onSuccess: async () => {
+      toast.success(t('Route slot updated successfully'))
+      await invalidateSlotsAndLines()
+    },
+    onError: (err: unknown) => {
+      toast.error(getApiErrorMessage(err, t('Failed to save route slot')))
+    },
+  })
+
+  const toggleLineEnabledMutation = useMutation({
+    mutationFn: ({ id, enabled }: { id: number; enabled: boolean }) =>
+      setRouteLineEnabled(id, enabled),
     onSuccess: async () => {
       toast.success(t('Route line updated successfully'))
       await invalidateSlotsAndLines()
@@ -205,8 +236,10 @@ export function useRouteLinesData(options: { channelsEnabled: boolean }) {
     channelsError: channelsQuery.error,
     refresh,
     saveSlotMutation,
+    setSlotDefaultLineMutation,
     createLineMutation,
     updateLineMutation,
+    toggleLineEnabledMutation,
     saveModelPriceMutation,
     deleteModelPriceMutation,
     saveBindingMutation,

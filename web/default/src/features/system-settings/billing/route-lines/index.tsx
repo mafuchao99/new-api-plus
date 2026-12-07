@@ -227,35 +227,16 @@ export function RouteLinesSection() {
   }
 
   const handleSetSlotDefault = (slot: RouteSlot, line: RouteLine) => {
-    data.saveSlotMutation.mutate({
-      id: slot.id,
-      payload: {
-        code: slot.code,
-        name: slot.name,
-        icon: slot.icon,
-        description: slot.description,
-        default_route_line_id: line.id,
-        enabled: slot.enabled,
-        sort: slot.sort,
-        remark: slot.remark,
-      },
+    data.setSlotDefaultLineMutation.mutate({
+      slotId: slot.id,
+      defaultRouteLineId: line.id,
     })
   }
 
   const handleQuickToggleEnabled = (line: RouteLine) => {
-    data.updateLineMutation.mutate({
+    data.toggleLineEnabledMutation.mutate({
       id: line.id,
-      payload: {
-        slot_id: line.slotId ?? null,
-        code: line.code,
-        name: line.name,
-        description: line.description,
-        default_ratio: line.defaultRatio ?? 1,
-        visible: line.visible,
-        enabled: !line.enabled,
-        sort: line.sort,
-        remark: line.remark,
-      },
+      enabled: !line.enabled,
     })
   }
 
@@ -523,8 +504,8 @@ export function RouteLinesSection() {
             onOpenLineDetail={handleOpenLineDetail}
             onSetSlotDefault={handleSetSlotDefault}
             onQuickToggleEnabled={handleQuickToggleEnabled}
-            isUpdatingDefault={data.saveSlotMutation.isPending}
-            isTogglingLine={data.updateLineMutation.isPending}
+            isUpdatingDefault={data.setSlotDefaultLineMutation.isPending}
+            isTogglingLine={data.toggleLineEnabledMutation.isPending}
           />
         </div>
       </div>
@@ -567,7 +548,7 @@ export function RouteLinesSection() {
         }
         deletingPriceId={deletingPriceId}
         deletingBindingId={deletingBindingId}
-        isUpdatingDefault={data.saveSlotMutation.isPending}
+        isUpdatingDefault={data.setSlotDefaultLineMutation.isPending}
       />
 
       {/* CRUD Dialogs */}

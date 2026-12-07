@@ -439,6 +439,30 @@ func TestRouteSwitchPreservesBillingOutsideTriggeredSlot(t *testing.T) {
 	require.NoError(t, model.DB.Model(&lines[0]).Update("enabled", true).Error)
 	require.NoError(t, model.DB.Model(&lines[1]).Update("enabled", true).Error)
 
+	// Cleaning up the retired default source line (removing its bindings and model prices)
+	// must NOT break the active lock on tokens[0], while still leaving unlocked tokens and
+	// unrelated models unaffected.
+	require.NoError(t, model.DB.Where("route_line_id = ?", lines[0].Id).Delete(&model.ChannelRouteBinding{}).Error)
+	require.NoError(t, model.DB.Where("route_line_id = ?", lines[0].Id).Delete(&model.RouteLineModelPrice{}).Error)
+	requireChannel(relayContext(tokens[0].Id), channels[0].Id, lines[1].Id)
+	_, _, matched, err = service.GetRouteLineSatisfiedChannel(&service.RetryParam{
+		Ctx: relayContext(tokens[1].Id), ModelName: "gpt-5", RequestPath: path,
+	})
+	require.NoError(t, err)
+	assert.False(t, matched)
+	_, _, matched, err = service.GetRouteLineSatisfiedChannel(&service.RetryParam{
+		Ctx: relayContext(tokens[0].Id), ModelName: "gpt-unrelated", RequestPath: path,
+	})
+	require.NoError(t, err)
+	assert.False(t, matched)
+	// Restore lines[0] binding and price for subsequent restore assertions
+	require.NoError(t, model.DB.Create(&model.ChannelRouteBinding{
+		RouteLineId: lines[0].Id, ChannelId: channels[0].Id, Enabled: true, Weight: 1,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.RouteLineModelPrice{
+		RouteLineId: lines[0].Id, ModelName: "gpt-5", BillingMode: model.RouteLineBillingModePerRequest, PerRequestPrice: &originalPrice, Enabled: true,
+	}).Error)
+
 	lockedRecords, _, err := model.ListRouteSwitchRecords(ctx, model.RouteSwitchActive, 0, 20, future)
 	require.NoError(t, err)
 	require.Len(t, lockedRecords, 1)

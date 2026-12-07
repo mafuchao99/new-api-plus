@@ -107,14 +107,21 @@ func formatUserLogs(logs []*Log, startIdx int) {
 			delete(otherMap, "request_body")
 			// Never expose route markup (>= 1) separately to end users; merge into effective route rate.
 			if userRouteRatio, ok := otherMap["user_route_ratio"].(float64); ok && userRouteRatio >= 1 {
-				if mode, _ := otherMap["route_line_billing_mode"].(string); mode == RouteLineBillingModeRatio {
+				switch mode, _ := otherMap["route_line_billing_mode"].(string); mode {
+				case RouteLineBillingModeRatio:
 					if baseRatio, ok := otherMap["route_line_ratio"].(float64); ok {
 						otherMap["route_line_ratio"] = math.Round(baseRatio*userRouteRatio*1e6) / 1e6
 					}
-				} else if mode == RouteLineBillingModePerRequest {
+				case RouteLineBillingModePerRequest:
 					if basePrice, ok := otherMap["route_line_price"].(float64); ok {
 						otherMap["route_line_price"] = math.Round(basePrice*userRouteRatio*1e6) / 1e6
 					}
+				case RouteLineBillingModeExpression:
+					baseMultiplier := 1.0
+					if existing, ok := otherMap["route_line_expression_multiplier"].(float64); ok && existing >= 0 {
+						baseMultiplier = existing
+					}
+					otherMap["route_line_expression_multiplier"] = math.Round(baseMultiplier*userRouteRatio*1e6) / 1e6
 				}
 				delete(otherMap, "user_route_ratio")
 				delete(otherMap, "user_route_ratio_source")

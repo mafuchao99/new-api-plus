@@ -279,8 +279,9 @@ export function PricingRoutePreview() {
 
   const filteredModels = useMemo(() => {
     const normalizedSearch = search.trim().toLowerCase()
-    const filtered = models.filter((model) => {
-      const hasMatchingLine = model.lines.some((line) => {
+    const filtered: RoutePricingModel[] = []
+    for (const model of models) {
+      const matchingLines = model.lines.filter((line) => {
         const matchesSlot =
           selectedSlot === null || line.category_id === selectedSlot
         const matchesRoute = routeLine === 'all' || line.id === routeLine
@@ -288,13 +289,18 @@ export function PricingRoutePreview() {
           billingMode === 'all' || line.billing_mode === billingMode
         return matchesSlot && matchesRoute && matchesBillingMode
       })
-      if (!hasMatchingLine) return false
-      if (normalizedSearch) {
-        const searchText = getModelSearchText(model, categoryById)
-        if (!searchText.includes(normalizedSearch)) return false
+      if (matchingLines.length === 0) continue
+
+      const scopedModel: RoutePricingModel = {
+        ...model,
+        lines: matchingLines,
       }
-      return true
-    })
+      if (normalizedSearch) {
+        const searchText = getModelSearchText(scopedModel, categoryById)
+        if (!searchText.includes(normalizedSearch)) continue
+      }
+      filtered.push(scopedModel)
+    }
     return sortModels(filtered, sortBy, routeLine)
   }, [
     models,

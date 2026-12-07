@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -717,4 +718,96 @@ func TestSettle_NonPerCallBilling_AppliesAdaptorAdjustment(t *testing.T) {
 	log := getLastLog(t)
 	require.NotNil(t, log)
 	assert.Equal(t, model.LogTypeRefund, log.Type)
+}
+
+func TestRecalculateTaskQuotaByTokens_UsesFrozenRatios(t *testing.T) {
+	oldModelRatio := ratio_setting.ModelRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"async-video-model":2.0}`))
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldModelRatio))
+	})
+
+	ctx := context.Background()
+
+	t.Run("uses frozen discounted model ratio instead of global model ratio", func(t *testing.T) {
+		truncate(t)
+		const userID, channelID = 40, 40
+		seedUser(t, userID, 10000)
+		seedChannel(t, channelID)
+
+		task := makeTask(userID, channelID, 1000, 0, BillingSourceWallet, 0)
+		task.Properties.OriginModelName = "async-video-model"
+		task.PrivateData.BillingContext = &model.TaskBillingContext{
+			ModelRatio:      0.5, // global 2.0 * route 0.5 * user 0.5
+			GroupRatio:      1.0,
+			HasFrozenRatios: true,
+			OriginModelName: "async-video-model",
+		}
+
+		// 1000 tokens * 0.5 frozen modelRatio * 1.0 groupRatio = 500 (not 2000 from global 2.0)
+		RecalculateTaskQuotaByTokens(ctx, task, 1000)
+
+		assert.Equal(t, 500, task.Quota)
+		assert.Equal(t, 10500, getUserQuota(t, userID)) // refunded 500
+	})
+
+	t.Run("preserves explicit frozen zero ratio without falling back to global ratio", func(t *testing.T) {
+		truncate(t)
+		const userID, channelID = 41, 41
+		seedUser(t, userID, 10000)
+		seedChannel(t, channelID)
+
+		task := makeTask(userID, channelID, 0, 0, BillingSourceWallet, 0)
+		task.Properties.OriginModelName = "async-video-model"
+		task.PrivateData.BillingContext = &model.TaskBillingContext{
+			ModelRatio:      0,
+			GroupRatio:      1.0,
+			HasFrozenRatios: true,
+			OriginModelName: "async-video-model",
+		}
+
+		// Frozen 0 ratio must NOT fall back to global 2.0 (which would charge 2000)
+		RecalculateTaskQuotaByTokens(ctx, task, 1000)
+
+		assert.Equal(t, 0, task.Quota)
+		assert.Equal(t, 10000, getUserQuota(t, userID))
+	})
+
+	t.Run("falls back to global model ratio for legacy tasks without billing snapshot", func(t *testing.T) {
+		truncate(t)
+		const userID, channelID = 42, 42
+		seedUser(t, userID, 10000)
+		seedChannel(t, channelID)
+
+		task := makeTask(userID, channelID, 1000, 0, BillingSourceWallet, 0)
+		task.Properties.OriginModelName = "async-video-model"
+		task.PrivateData.BillingContext = nil
+
+		// 1000 tokens * global 2.0 * group 1.0 = 2000 -> delta +1000
+		RecalculateTaskQuotaByTokens(ctx, task, 1000)
+
+		assert.Equal(t, 2000, task.Quota)
+		assert.Equal(t, 9000, getUserQuota(t, userID))
+	})
+
+	t.Run("skips token recalculation for per-call tasks", func(t *testing.T) {
+		truncate(t)
+		const userID, channelID = 43, 43
+		seedUser(t, userID, 10000)
+		seedChannel(t, channelID)
+
+		task := makeTask(userID, channelID, 1200, 0, BillingSourceWallet, 0)
+		task.Properties.OriginModelName = "async-video-model"
+		task.PrivateData.BillingContext = &model.TaskBillingContext{
+			ModelPrice:      0.24,
+			PerCallBilling:  true,
+			HasFrozenRatios: true,
+			OriginModelName: "async-video-model",
+		}
+
+		RecalculateTaskQuotaByTokens(ctx, task, 1000)
+
+		assert.Equal(t, 1200, task.Quota)
+		assert.Equal(t, 10000, getUserQuota(t, userID))
+	})
 }

@@ -164,6 +164,7 @@ export interface LogOtherData {
   route_line_billing_mode?: string
   route_line_ratio?: number
   route_line_price?: number
+  route_line_expression_multiplier?: number
   route_line_model_rule?: string
   user_route_ratio?: number
   user_route_ratio_source?: string
