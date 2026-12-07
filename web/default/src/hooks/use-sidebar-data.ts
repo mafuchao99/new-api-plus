@@ -28,6 +28,7 @@ import {
   ListTodo,
   MessageSquare,
   Radio,
+  Route,
   ServerCog,
   Settings,
   Ticket,
@@ -124,6 +125,12 @@ export function useSidebarData(): SidebarData {
             title: t('Channels'),
             url: '/channels',
             icon: Radio,
+          },
+          {
+            title: t('Route Switch Rules'),
+            url: '/route-switch-rules',
+            icon: Route,
+            requiredRole: ROLE.ADMIN,
           },
           {
             title: t('Models'),

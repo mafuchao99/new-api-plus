@@ -240,6 +240,18 @@ func SetApiRouter(router *gin.Engine) {
 			routeLineRoute.POST("/:id/bindings", controller.SaveChannelRouteBinding)
 			routeLineRoute.DELETE("/:id/bindings/:binding_id", controller.DeleteChannelRouteBinding)
 		}
+		routeSwitchRuleRoute := apiRouter.Group("/route-switch-rules", middleware.AdminAuth())
+		{
+			routeSwitchRuleRoute.GET("/", controller.GetRouteSwitchRules)
+			routeSwitchRuleRoute.GET("/options", controller.GetRouteSwitchOptions)
+			routeSwitchRuleRoute.GET("/records", controller.GetRouteSwitchRecords)
+			routeSwitchRuleRoute.POST("/records/:id/restore", controller.RestoreRouteSwitchRecord)
+			routeSwitchRuleRoute.POST("/simulate", controller.SimulateRouteSwitchRule)
+			routeSwitchRuleRoute.POST("/", controller.CreateRouteSwitchRule)
+			routeSwitchRuleRoute.PUT("/:id", controller.UpdateRouteSwitchRule)
+			routeSwitchRuleRoute.PATCH("/:id/enabled", controller.SetRouteSwitchRuleEnabled)
+			routeSwitchRuleRoute.DELETE("/:id", controller.DeleteRouteSwitchRule)
+		}
 		channelRoute := apiRouter.Group("/channel")
 		channelRoute.Use(middleware.AdminAuth())
 		{

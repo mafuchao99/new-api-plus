@@ -25,6 +25,13 @@ type unavailableCustomRouteLine struct {
 	bindings  []model.ChannelRouteBinding
 }
 
+const routeSwitchRequestSelectionKey = "route_switch_request_selection"
+
+type routeSwitchRequestSelection struct {
+	selection       model.EffectiveRouteLineSelection
+	sourceChannelId int
+}
+
 func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.EffectiveRouteLineSelection, bool, error) {
 	if param == nil || param.Ctx == nil || strings.TrimSpace(param.ModelName) == "" {
 		return nil, nil, false, nil
@@ -34,6 +41,26 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 	if tokenId <= 0 {
 		clearRouteLineContext(param.Ctx)
 		return nil, nil, false, nil
+	}
+
+	cachedSwitch, switchChecked := param.Ctx.Get(routeSwitchRequestSelectionKey)
+	if chosen, ok := cachedSwitch.(routeSwitchRequestSelection); ok {
+		// The middleware selected and priced this line before the first attempt.
+		// Retries may change channels, but must preserve its billing line.
+		bindings, err := model.ListEnabledRouteLineBindings([]int{chosen.selection.Line.Id})
+		if err != nil {
+			return nil, nil, true, err
+		}
+		candidates := routeSwitchTargetBindings(bindings, chosen.sourceChannelId, param.ModelName, param.RequestPath)
+		channel, err := selectRouteLineBindingChannel(candidates, param.GetRetry())
+		if err != nil {
+			return nil, nil, true, err
+		}
+		setRouteLineContext(param.Ctx, chosen.selection)
+		return channel, &chosen.selection, true, nil
+	}
+	if !switchChecked {
+		param.Ctx.Set(routeSwitchRequestSelectionKey, nil)
 	}
 
 	// 核心规则：
@@ -119,12 +146,23 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 	}
 
 	selected := matchedLines[0]
+	var automatic *routeSwitchRequestSelection
+	if !switchChecked {
+		automatic, bindings = resolveRouteSwitchSelection(param, tokenId, selected.selection)
+		if automatic != nil {
+			selected.selection = automatic.selection
+			selected.bindings = bindings
+		}
+	}
 	channel, err := selectRouteLineBindingChannel(selected.bindings, param.GetRetry())
 	if err != nil {
 		clearRouteLineContext(param.Ctx)
 		return nil, nil, true, err
 	}
 	setRouteLineContext(param.Ctx, selected.selection)
+	if automatic != nil {
+		param.Ctx.Set(routeSwitchRequestSelectionKey, *automatic)
+	}
 	return channel, &selected.selection, true, nil
 }
 

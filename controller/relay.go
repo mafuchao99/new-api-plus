@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -187,6 +188,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
+	requestIsStream := relayInfo.IsStream
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
@@ -197,7 +199,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 
-		addUsedChannel(c, channel.Id)
+		firstAttemptOnChannel := addUsedChannel(c, channel.Id)
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
 			// Ensure consistent 413 for oversized bodies even when error occurs later (e.g., retry path)
@@ -209,6 +211,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
+
+		if firstAttemptOnChannel && relayFormat != types.RelayFormatOpenAIRealtime {
+			err := service.TrackRouteSwitchAttempt(c.Request.Context(), service.RouteSwitchAttempt{
+				TokenId: relayInfo.TokenId, ChannelId: channel.Id, ChannelName: channel.Name,
+				RouteSlotId: common.GetContextKeyInt(c, constant.ContextKeyRouteSlotId),
+				RouteLine:   common.GetContextKeyString(c, constant.ContextKeyRouteLineName),
+				RequestId:   relayInfo.RequestId, ModelName: relayInfo.OriginModelName,
+				RequestPath: c.Request.URL.Path, IsStream: requestIsStream,
+			})
+			if err != nil {
+				logger.LogWarn(c, fmt.Sprintf("track automatic route switch: %s", err))
+			}
+		}
 
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
@@ -255,10 +270,13 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
-func addUsedChannel(c *gin.Context, channelId int) {
+func addUsedChannel(c *gin.Context, channelId int) bool {
 	useChannel := c.GetStringSlice("use_channel")
-	useChannel = append(useChannel, fmt.Sprintf("%d", channelId))
+	id := fmt.Sprintf("%d", channelId)
+	firstAttempt := !slices.Contains(useChannel, id)
+	useChannel = append(useChannel, id)
 	c.Set("use_channel", useChannel)
+	return firstAttempt
 }
 
 func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {

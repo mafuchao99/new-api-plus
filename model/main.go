@@ -304,6 +304,9 @@ func migrateDB() error {
 		&RouteLineModelPrice{},
 		&ChannelRouteBinding{},
 		&ApiKeyRouteOverride{},
+		&RouteSwitchRule{},
+		&RouteSwitchRecord{},
+		&RouteSwitchOverride{},
 		&UserMonthlyUsage{},
 		&UpstreamAccount{},
 	)
@@ -370,6 +373,9 @@ func migrateDBFast() error {
 		{&RouteLineModelPrice{}, "RouteLineModelPrice"},
 		{&ChannelRouteBinding{}, "ChannelRouteBinding"},
 		{&ApiKeyRouteOverride{}, "ApiKeyRouteOverride"},
+		{&RouteSwitchRule{}, "RouteSwitchRule"},
+		{&RouteSwitchRecord{}, "RouteSwitchRecord"},
+		{&RouteSwitchOverride{}, "RouteSwitchOverride"},
 		{&UserMonthlyUsage{}, "UserMonthlyUsage"},
 		{&UpstreamAccount{}, "UpstreamAccount"},
 	}

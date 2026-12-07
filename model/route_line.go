@@ -16,8 +16,9 @@ const (
 	RouteLineBillingModePerRequest = "per_request"
 	RouteLineBillingModeExpression = "expression"
 
-	RouteLineSourceDefault = "default"
-	RouteLineSourceCustom  = "custom"
+	RouteLineSourceDefault   = "default"
+	RouteLineSourceCustom    = "custom"
+	RouteLineSourceAutomatic = "automatic"
 )
 
 type RouteLine struct {
