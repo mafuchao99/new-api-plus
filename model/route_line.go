@@ -70,18 +70,19 @@ type RouteLineModelPrice struct {
 }
 
 type ChannelRouteBinding struct {
-	Id          int        `json:"id"`
-	ChannelId   int        `json:"channel_id" gorm:"index;not null;uniqueIndex:idx_channel_route_binding"`
-	RouteLineId int        `json:"route_line_id" gorm:"index;not null;uniqueIndex:idx_channel_route_binding"`
-	IsDefault   bool       `json:"is_default"`
-	Enabled     bool       `json:"enabled"`
-	Priority    int        `json:"priority"`
-	Weight      int        `json:"weight"`
-	Description string     `json:"description" gorm:"type:text"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
-	RouteLine   *RouteLine `json:"-" gorm:"foreignKey:RouteLineId"`
-	Channel     *Channel   `json:"channel,omitempty" gorm:"foreignKey:ChannelId"`
+	Id                int        `json:"id"`
+	ChannelId         int        `json:"channel_id" gorm:"index;not null;uniqueIndex:idx_channel_route_binding"`
+	RouteLineId       int        `json:"route_line_id" gorm:"index;not null;uniqueIndex:idx_channel_route_binding"`
+	IsDefault         bool       `json:"is_default"`
+	Enabled           bool       `json:"enabled"`
+	Priority          int        `json:"priority"`
+	NonStreamPriority *int       `json:"non_stream_priority"`
+	Weight            int        `json:"weight"`
+	Description       string     `json:"description" gorm:"type:text"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+	RouteLine         *RouteLine `json:"-" gorm:"foreignKey:RouteLineId"`
+	Channel           *Channel   `json:"channel,omitempty" gorm:"foreignKey:ChannelId"`
 }
 
 type EffectiveRouteLineSelection struct {
@@ -368,7 +369,7 @@ func SaveRouteLineModelPrice(price *RouteLineModelPrice) error {
 	})
 }
 
-func SaveChannelRouteBinding(binding *ChannelRouteBinding) error {
+func SaveChannelRouteBinding(binding *ChannelRouteBinding, updateNonStreamPriority bool) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		if binding.IsDefault {
 			if err := tx.Model(&ChannelRouteBinding{}).
@@ -385,6 +386,10 @@ func SaveChannelRouteBinding(binding *ChannelRouteBinding) error {
 		if err == nil {
 			binding.Id = existing.Id
 			binding.CreatedAt = existing.CreatedAt
+			if !updateNonStreamPriority {
+				binding.NonStreamPriority = existing.NonStreamPriority
+				return tx.Omit("NonStreamPriority").Save(binding).Error
+			}
 			return tx.Save(binding).Error
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"math"
 	"strconv"
 	"strings"
@@ -22,15 +23,16 @@ type routeLineChannelDTO struct {
 }
 
 type routeLineBindingDTO struct {
-	Id          int                  `json:"id"`
-	ChannelId   int                  `json:"channel_id"`
-	RouteLineId int                  `json:"route_line_id"`
-	IsDefault   bool                 `json:"is_default"`
-	Enabled     bool                 `json:"enabled"`
-	Priority    int                  `json:"priority"`
-	Weight      int                  `json:"weight"`
-	Description string               `json:"description"`
-	Channel     *routeLineChannelDTO `json:"channel,omitempty"`
+	Id                int                  `json:"id"`
+	ChannelId         int                  `json:"channel_id"`
+	RouteLineId       int                  `json:"route_line_id"`
+	IsDefault         bool                 `json:"is_default"`
+	Enabled           bool                 `json:"enabled"`
+	Priority          int                  `json:"priority"`
+	NonStreamPriority *int                 `json:"non_stream_priority"`
+	Weight            int                  `json:"weight"`
+	Description       string               `json:"description"`
+	Channel           *routeLineChannelDTO `json:"channel,omitempty"`
 }
 
 type routeSlotDTO struct {
@@ -102,12 +104,13 @@ type saveRouteLineModelPriceRequest struct {
 }
 
 type saveChannelRouteBindingRequest struct {
-	ChannelId   int    `json:"channel_id"`
-	IsDefault   *bool  `json:"is_default"`
-	Enabled     *bool  `json:"enabled"`
-	Priority    int    `json:"priority"`
-	Weight      int    `json:"weight"`
-	Description string `json:"description"`
+	ChannelId         int             `json:"channel_id"`
+	IsDefault         *bool           `json:"is_default"`
+	Enabled           *bool           `json:"enabled"`
+	Priority          int             `json:"priority"`
+	NonStreamPriority json.RawMessage `json:"non_stream_priority"`
+	Weight            int             `json:"weight"`
+	Description       string          `json:"description"`
 }
 
 func GetRouteLines(c *gin.Context) {
@@ -509,6 +512,13 @@ func SaveChannelRouteBinding(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	var nonStreamPriority *int
+	if req.NonStreamPriority != nil {
+		if err := common.Unmarshal(req.NonStreamPriority, &nonStreamPriority); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 
 	enabled := true
 	if req.Enabled != nil {
@@ -519,15 +529,16 @@ func SaveChannelRouteBinding(c *gin.Context) {
 		isDefault = *req.IsDefault
 	}
 	binding := model.ChannelRouteBinding{
-		ChannelId:   req.ChannelId,
-		RouteLineId: routeLineId,
-		IsDefault:   isDefault,
-		Enabled:     enabled,
-		Priority:    req.Priority,
-		Weight:      req.Weight,
-		Description: strings.TrimSpace(req.Description),
+		ChannelId:         req.ChannelId,
+		RouteLineId:       routeLineId,
+		IsDefault:         isDefault,
+		Enabled:           enabled,
+		Priority:          req.Priority,
+		NonStreamPriority: nonStreamPriority,
+		Weight:            req.Weight,
+		Description:       strings.TrimSpace(req.Description),
 	}
-	if err := model.SaveChannelRouteBinding(&binding); err != nil {
+	if err := model.SaveChannelRouteBinding(&binding, req.NonStreamPriority != nil); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -595,14 +606,15 @@ func routeLineToDTO(line model.RouteLine) routeLineDTO {
 	}
 	for _, binding := range line.Bindings {
 		bindingDTO := routeLineBindingDTO{
-			Id:          binding.Id,
-			ChannelId:   binding.ChannelId,
-			RouteLineId: binding.RouteLineId,
-			IsDefault:   binding.IsDefault,
-			Enabled:     binding.Enabled,
-			Priority:    binding.Priority,
-			Weight:      binding.Weight,
-			Description: binding.Description,
+			Id:                binding.Id,
+			ChannelId:         binding.ChannelId,
+			RouteLineId:       binding.RouteLineId,
+			IsDefault:         binding.IsDefault,
+			Enabled:           binding.Enabled,
+			Priority:          binding.Priority,
+			NonStreamPriority: binding.NonStreamPriority,
+			Weight:            binding.Weight,
+			Description:       binding.Description,
 		}
 		if binding.Channel != nil {
 			bindingDTO.Channel = &routeLineChannelDTO{

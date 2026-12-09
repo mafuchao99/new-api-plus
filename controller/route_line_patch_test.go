@@ -8,7 +8,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -87,4 +90,128 @@ func TestPatchRouteLineEnabledAndSlotDefaultPreserveOtherFields(t *testing.T) {
 	assert.Equal(t, line.Id, *updatedSlot.DefaultRouteLineId)
 	assert.Equal(t, "Claude Slot", updatedSlot.Name)
 	assert.Equal(t, "Updated by admin A", updatedSlot.Description)
+}
+
+func TestChannelBindingNonStreamPriority(t *testing.T) {
+	oldDB := model.DB
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	model.DB = db
+	t.Cleanup(func() {
+		model.DB = oldDB
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(
+		&model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineModelPrice{}, &model.ChannelRouteBinding{},
+		&model.Channel{}, &model.Token{}, &model.ApiKeyRouteOverride{}, &model.RouteSwitchRule{}, &model.RouteSwitchOverride{},
+	))
+
+	slot := model.RouteSlot{Code: "gpt-chat", Name: "GPT Chat", Enabled: true}
+	require.NoError(t, db.Create(&slot).Error)
+	line := model.RouteLine{SlotId: &slot.Id, Code: "default-chat", Name: "Default Chat", Enabled: true}
+	require.NoError(t, db.Create(&line).Error)
+	require.NoError(t, db.Model(&slot).Update("default_route_line_id", line.Id).Error)
+	token := model.Token{Key: "test-chat-token"}
+	require.NoError(t, db.Create(&token).Error)
+	channels := []model.Channel{
+		{Name: "A", Key: "upstream-a", Type: constant.ChannelTypeOpenAI, Models: "gpt-test"},
+		{Name: "B", Key: "upstream-b", Type: constant.ChannelTypeOpenAI, Models: "gpt-test"},
+	}
+	require.NoError(t, db.Create(&channels).Error)
+	require.NoError(t, db.Create(&model.ChannelRouteBinding{
+		RouteLineId: line.Id, ChannelId: channels[1].Id, Enabled: true, Priority: 5, Weight: 100,
+	}).Error)
+
+	router := gin.New()
+	router.POST("/api/route-lines/:id/bindings", SaveChannelRouteBinding)
+	router.GET("/api/route-lines", GetRouteLines)
+	router.POST("/v1/chat/completions", middleware.BodyStorageCleanup(), func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
+	}, middleware.Distribute(), func(c *gin.Context) {
+		var request struct {
+			Stream bool `json:"stream"`
+		}
+		if err := common.UnmarshalBodyReusable(c, &request); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		firstChannelId := common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+		retry, _, matched, err := service.GetRouteLineSatisfiedChannel(&service.RetryParam{
+			Ctx: c, ModelName: "gpt-test", RequestPath: c.Request.URL.Path, IsStream: request.Stream, Retry: common.GetPointer(1),
+		})
+		if err != nil || !matched || retry == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": fmt.Sprint(err)})
+			return
+		}
+		c.JSON(http.StatusOK, []int{firstChannelId, retry.Id})
+	})
+
+	bindingURL := fmt.Sprintf("/api/route-lines/%d/bindings", line.Id)
+	savePriority := func(extra string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"channel_id":%d,"priority":5%s}`, channels[0].Id, extra)
+		req := httptest.NewRequest(http.MethodPost, bindingURL, bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		var response struct {
+			Success bool `json:"success"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
+		require.True(t, response.Success, rec.Body.String())
+	}
+	checkStoredPriority := func(want *int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/route-lines", nil))
+		var response struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Items []routeLineDTO `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
+		require.True(t, response.Success, rec.Body.String())
+		require.Len(t, response.Data.Items, 1)
+		require.Len(t, response.Data.Items[0].Bindings, 2)
+		for _, binding := range response.Data.Items[0].Bindings {
+			if binding.ChannelId == channels[0].Id {
+				assert.Equal(t, want, binding.NonStreamPriority)
+				return
+			}
+		}
+		t.Fatal("missing channel A binding")
+	}
+
+	savePriority(`,"non_stream_priority":15`)
+	savePriority("") // Older clients omit the new field.
+	checkStoredPriority(common.GetPointer(15))
+	for _, tc := range []struct {
+		name string
+		body string
+		want []int
+	}{
+		{"streaming keeps weighted selection", `{"model":"gpt-test","stream":true}`, []int{channels[1].Id, channels[1].Id}},
+		{"non-streaming", `{"model":"gpt-test","stream":false}`, []int{channels[0].Id, channels[1].Id}},
+		{"stream omitted", `{"model":"gpt-test"}`, []int{channels[0].Id, channels[1].Id}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var got []int
+			require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &got))
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	savePriority(`,"non_stream_priority":0`)
+	checkStoredPriority(common.GetPointer(0))
+	savePriority(`,"non_stream_priority":null`)
+	checkStoredPriority(nil)
 }

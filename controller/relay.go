@@ -184,6 +184,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		TokenGroup:  relayInfo.TokenGroup,
 		ModelName:   relayInfo.OriginModelName,
 		RequestPath: c.Request.URL.Path,
+		IsStream:    relayInfo.IsStream || relayFormat == types.RelayFormatOpenAIRealtime,
 		Retry:       common.GetPointer(0),
 	}
 	relayInfo.RetryIndex = 0

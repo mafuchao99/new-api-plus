@@ -16,6 +16,7 @@ type RetryParam struct {
 	TokenGroup   string
 	ModelName    string
 	RequestPath  string
+	IsStream     bool
 	Retry        *int
 	resetNextTry bool
 }

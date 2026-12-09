@@ -58,6 +58,7 @@ export type RouteLineBinding = {
   isDefault: boolean
   enabled: boolean
   priority: number
+  nonStreamPriority: number | null
   weight: number
 }
 
@@ -94,6 +95,7 @@ export type ApiRouteLineBinding = {
   is_default: boolean
   enabled: boolean
   priority: number
+  non_stream_priority?: number | null
   weight: number
   description: string
   channel?: {
@@ -172,6 +174,7 @@ export type SaveBindingPayload = {
   is_default: boolean
   enabled: boolean
   priority: number
+  non_stream_priority: number | null
   weight: number
   description: string
 }
@@ -270,6 +273,13 @@ export const modelPriceSchema = z
 export const bindingSchema = z.object({
   channelId: z.number().int().min(1, 'Channel is required'),
   priority: z.number().int('Priority must be an integer'),
+  nonStreamPriority: z
+    .string()
+    .trim()
+    .refine((value) => {
+      if (value === '') return true
+      return /^-?\d+$/.test(value) && Number.isSafeInteger(Number(value))
+    }, 'Priority must be an integer'),
   weight: z.number().int('Weight must be an integer'),
   description: z
     .string()

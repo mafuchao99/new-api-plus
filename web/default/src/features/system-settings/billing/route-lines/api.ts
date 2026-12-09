@@ -128,6 +128,7 @@ function normalizeRouteLine(line: ApiRouteLine): RouteLine {
       isDefault: binding.is_default ?? false,
       enabled: binding.enabled,
       priority: binding.priority,
+      nonStreamPriority: binding.non_stream_priority ?? null,
       weight: binding.weight,
     })),
   }

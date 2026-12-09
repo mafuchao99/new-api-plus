@@ -131,6 +131,11 @@ function BindingCard(props: {
                 {t('Disabled')}
               </Badge>
             )}
+            {props.binding.nonStreamPriority !== null && (
+              <Badge variant='outline' className='h-5 px-1.5 text-[11px]'>
+                {t('Non-streaming priority')} {props.binding.nonStreamPriority}
+              </Badge>
+            )}
           </div>
           {props.binding.description && (
             <p className='text-muted-foreground mt-1 text-xs'>

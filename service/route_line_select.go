@@ -54,7 +54,7 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 			return nil, nil, true, err
 		}
 		candidates := routeSwitchTargetBindings(bindings, chosen.sourceChannelId, param.ModelName, param.RequestPath)
-		channel, err := selectRouteLineBindingChannel(candidates, param.GetRetry())
+		channel, err := selectRouteLineBindingChannel(candidates, param.IsStream, param.GetRetry())
 		if err != nil {
 			return nil, nil, true, err
 		}
@@ -187,7 +187,7 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 		selected.selection = automatic.selection
 		selected.bindings = bindings
 	}
-	channel, err := selectRouteLineBindingChannel(selected.bindings, param.GetRetry())
+	channel, err := selectRouteLineBindingChannel(selected.bindings, param.IsStream, param.GetRetry())
 	if err != nil {
 		clearRouteLineContext(param.Ctx)
 		return nil, nil, true, err
@@ -408,18 +408,22 @@ func routeLineModelPricesClaimModel(prices []model.RouteLineModelPrice, modelNam
 	return false
 }
 
-func selectRouteLineBindingChannel(bindings []model.ChannelRouteBinding, retry int) (*model.Channel, error) {
+func selectRouteLineBindingChannel(bindings []model.ChannelRouteBinding, isStream bool, retry int) (*model.Channel, error) {
 	if len(bindings) == 0 {
 		return nil, errors.New("线路没有可用渠道")
 	}
 
-	uniquePriorities := make(map[int]struct{}, len(bindings))
+	bindingsByPriority := make(map[int][]model.ChannelRouteBinding, len(bindings))
+	priorities := make([]int, 0, len(bindings))
 	for _, binding := range bindings {
-		uniquePriorities[binding.Priority] = struct{}{}
-	}
-	priorities := make([]int, 0, len(uniquePriorities))
-	for priority := range uniquePriorities {
-		priorities = append(priorities, priority)
+		priority := binding.Priority
+		if !isStream && binding.NonStreamPriority != nil {
+			priority = *binding.NonStreamPriority
+		}
+		if len(bindingsByPriority[priority]) == 0 {
+			priorities = append(priorities, priority)
+		}
+		bindingsByPriority[priority] = append(bindingsByPriority[priority], binding)
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(priorities)))
 
@@ -429,26 +433,14 @@ func selectRouteLineBindingChannel(bindings []model.ChannelRouteBinding, retry i
 	if retry < 0 {
 		retry = 0
 	}
-	targetPriority := priorities[retry]
-
-	targetBindings := make([]model.ChannelRouteBinding, 0, len(bindings))
-	sumWeight := 0
-	for _, binding := range bindings {
-		if binding.Priority != targetPriority {
-			continue
-		}
-		weight := binding.Weight
-		if weight < 0 {
-			weight = 0
-		}
-		sumWeight += weight
-		targetBindings = append(targetBindings, binding)
-	}
-	if len(targetBindings) == 0 {
-		return nil, errors.New("线路优先级没有可用渠道")
-	}
+	targetBindings := bindingsByPriority[priorities[retry]]
 	if len(targetBindings) == 1 {
 		return targetBindings[0].Channel, nil
+	}
+
+	sumWeight := 0
+	for _, binding := range targetBindings {
+		sumWeight += max(binding.Weight, 0)
 	}
 
 	smoothingFactor := 1
@@ -466,10 +458,7 @@ func selectRouteLineBindingChannel(bindings []model.ChannelRouteBinding, retry i
 	}
 	randomWeight := common.GetRandomInt(totalWeight)
 	for _, binding := range targetBindings {
-		weight := binding.Weight
-		if weight < 0 {
-			weight = 0
-		}
+		weight := max(binding.Weight, 0)
 		randomWeight -= weight*smoothingFactor + smoothingAdjustment
 		if randomWeight < 0 {
 			return binding.Channel, nil

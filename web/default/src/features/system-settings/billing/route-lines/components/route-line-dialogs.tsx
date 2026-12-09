@@ -1201,6 +1201,7 @@ export function ChannelBindingDialog(props: {
     defaultValues: {
       channelId: 0,
       priority: 0,
+      nonStreamPriority: '',
       weight: 100,
       description: '',
       isDefault: false,
@@ -1214,6 +1215,10 @@ export function ChannelBindingDialog(props: {
       form.reset({
         channelId: props.editingBinding.channelId,
         priority: props.editingBinding.priority,
+        nonStreamPriority:
+          props.editingBinding.nonStreamPriority === null
+            ? ''
+            : String(props.editingBinding.nonStreamPriority),
         weight: props.editingBinding.weight,
         description: props.editingBinding.description,
         isDefault: props.editingBinding.isDefault,
@@ -1224,6 +1229,7 @@ export function ChannelBindingDialog(props: {
     form.reset({
       channelId: 0,
       priority: 0,
+      nonStreamPriority: '',
       weight: 100,
       description: '',
       isDefault: false,
@@ -1238,6 +1244,12 @@ export function ChannelBindingDialog(props: {
       (binding) => binding.channelId === selectedChannelId
     )
     form.setValue('priority', existing?.priority ?? 0)
+    form.setValue(
+      'nonStreamPriority',
+      existing?.nonStreamPriority != null
+        ? String(existing.nonStreamPriority)
+        : ''
+    )
     form.setValue('weight', existing?.weight ?? 100)
     form.setValue('description', existing?.description ?? '')
     form.setValue('isDefault', existing?.isDefault ?? false)
@@ -1246,6 +1258,7 @@ export function ChannelBindingDialog(props: {
 
   const handleSubmit = form.handleSubmit((values) => {
     if (!props.line) return
+    const nonStreamPriorityText = values.nonStreamPriority.trim()
     props.onSubmit({
       routeLineId: props.line.id,
       payload: {
@@ -1253,6 +1266,8 @@ export function ChannelBindingDialog(props: {
         is_default: values.isDefault,
         enabled: values.enabled,
         priority: values.priority,
+        non_stream_priority:
+          nonStreamPriorityText === '' ? null : Number(nonStreamPriorityText),
         weight: values.weight,
         description: values.description.trim(),
       },
@@ -1373,6 +1388,27 @@ export function ChannelBindingDialog(props: {
               )}
             />
           </div>
+
+          <FormField
+            control={form.control}
+            name='nonStreamPriority'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Non-streaming priority')}</FormLabel>
+                <FormControl>
+                  <Input
+                    {...field}
+                    type='text'
+                    inputMode='numeric'
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t('Leave blank to use the default priority.')}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
 
           <FormField
             control={form.control}

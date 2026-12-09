@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,8 +26,41 @@ import (
 )
 
 type ModelRequest struct {
-	Model string `json:"model"`
-	Group string `json:"group,omitempty"`
+	Model        string          `json:"model"`
+	Group        string          `json:"group,omitempty"`
+	Stream       json.RawMessage `json:"stream,omitempty"`
+	StreamFormat string          `json:"stream_format,omitempty"`
+}
+
+func (r *ModelRequest) IsStream(c *gin.Context) bool {
+	path := c.Request.URL.Path
+	switch relayconstant.Path2RelayMode(path) {
+	case relayconstant.RelayModeRealtime:
+		return true
+	case relayconstant.RelayModeGemini:
+		if strings.HasSuffix(path, ":embedContent") || strings.HasSuffix(path, ":batchEmbedContents") {
+			return false
+		}
+		return (&dto.GeminiChatRequest{}).IsStream(c)
+	case relayconstant.RelayModeAudioSpeech, relayconstant.RelayModeAudioTranscription, relayconstant.RelayModeAudioTranslation:
+		return r.StreamFormat == "sse"
+	case relayconstant.RelayModeResponsesCompact, relayconstant.RelayModeEmbeddings, relayconstant.RelayModeRerank:
+		return false
+	default:
+		if len(r.Stream) == 0 {
+			return false
+		}
+		var stream bool
+		if err := common.Unmarshal(r.Stream, &stream); err == nil {
+			return stream
+		}
+		var streamStr string
+		if err := common.Unmarshal(r.Stream, &streamStr); err == nil {
+			stream, _ = strconv.ParseBool(strings.TrimSpace(streamStr))
+			return stream
+		}
+		return false
+	}
 }
 
 func Distribute() func(c *gin.Context) {
@@ -107,6 +141,7 @@ func Distribute() func(c *gin.Context) {
 					ModelName:   modelRequest.Model,
 					TokenGroup:  usingGroup,
 					RequestPath: c.Request.URL.Path,
+					IsStream:    modelRequest.IsStream(c),
 					Retry:       common.GetPointer(0),
 				})
 				if err != nil {
@@ -234,7 +269,7 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 		return nil, errors.New("invalid JSON request body")
 	}
 
-	values := gjson.GetManyBytes(requestBody, "model", "group")
+	values := gjson.GetManyBytes(requestBody, "model", "group", "stream", "stream_format")
 	model, err := getJSONStringValue(values[0], "model")
 	if err != nil {
 		return nil, err
@@ -249,9 +284,16 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	}
 	c.Request.Body = io.NopCloser(storage)
 
+	var stream json.RawMessage
+	if values[2].Type == gjson.True {
+		stream = json.RawMessage("true")
+	}
+
 	return &ModelRequest{
-		Model: model,
-		Group: group,
+		Model:        model,
+		Group:        group,
+		Stream:       stream,
+		StreamFormat: values[3].String(),
 	}, nil
 }
 
@@ -364,7 +406,7 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
-		modelRequest.Model = req.Model
+		modelRequest = *req
 	}
 	if strings.HasPrefix(c.Request.URL.Path, "/v1/realtime") {
 		//wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview-2024-10-01
@@ -387,8 +429,11 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		contentType := c.ContentType()
 		if slices.Contains([]string{gin.MIMEPOSTForm, gin.MIMEMultipartPOSTForm}, contentType) {
 			req, err := getModelFromRequest(c)
-			if err == nil && req.Model != "" {
-				modelRequest.Model = req.Model
+			if err == nil {
+				modelRequest.Model = common.GetStringIfEmpty(req.Model, modelRequest.Model)
+				if len(req.Stream) > 0 {
+					modelRequest.Stream = req.Stream
+				}
 			}
 		}
 	}
@@ -399,15 +444,17 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 			modelRequest.Model = common.GetStringIfEmpty(modelRequest.Model, "tts-1")
 		} else if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/translations") {
 			// 先尝试从请求读取
-			if req, err := getModelFromRequest(c); err == nil && req.Model != "" {
-				modelRequest.Model = req.Model
+			if req, err := getModelFromRequest(c); err == nil {
+				modelRequest.Model = common.GetStringIfEmpty(req.Model, modelRequest.Model)
+				modelRequest.StreamFormat = common.GetStringIfEmpty(req.StreamFormat, modelRequest.StreamFormat)
 			}
 			modelRequest.Model = common.GetStringIfEmpty(modelRequest.Model, "whisper-1")
 			relayMode = relayconstant.RelayModeAudioTranslation
 		} else if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/transcriptions") {
 			// 先尝试从请求读取
-			if req, err := getModelFromRequest(c); err == nil && req.Model != "" {
-				modelRequest.Model = req.Model
+			if req, err := getModelFromRequest(c); err == nil {
+				modelRequest.Model = common.GetStringIfEmpty(req.Model, modelRequest.Model)
+				modelRequest.StreamFormat = common.GetStringIfEmpty(req.StreamFormat, modelRequest.StreamFormat)
 			}
 			modelRequest.Model = common.GetStringIfEmpty(modelRequest.Model, "whisper-1")
 			relayMode = relayconstant.RelayModeAudioTranscription
@@ -420,8 +467,7 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
-		modelRequest.Model = req.Model
-		modelRequest.Group = req.Group
+		modelRequest = *req
 		common.SetContextKey(c, constant.ContextKeyTokenGroup, modelRequest.Group)
 	}
 
