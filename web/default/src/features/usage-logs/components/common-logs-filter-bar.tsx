@@ -19,7 +19,15 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQueryClient, useIsFetching } from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
 import type { Table } from '@tanstack/react-table'
-import { Download, Eye, EyeOff, KeyRound, Loader2, Wrench } from 'lucide-react'
+import {
+  Download,
+  Eye,
+  EyeOff,
+  History,
+  KeyRound,
+  Loader2,
+  Wrench,
+} from 'lucide-react'
 import { lazy, Suspense, useState, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -67,6 +75,14 @@ const CorrectionDialog = lazy(() =>
   import('./dialogs/correction-dialog').then((module) => ({
     default: module.CorrectionDialog,
   }))
+)
+
+const UserQuotaHistoryDrawer = lazy(() =>
+  import('@/features/users/quota-history/user-quota-history-drawer').then(
+    (module) => ({
+      default: module.UserQuotaHistoryDrawer,
+    })
+  )
 )
 
 const route = getRouteApi('/_authenticated/usage-logs/$section')
@@ -142,6 +158,7 @@ export function CommonLogsFilterBar<TData>(
   const [isExporting, setIsExporting] = useState(false)
   const [isExportingByKey, setIsExportingByKey] = useState(false)
   const [correctionOpen, setCorrectionOpen] = useState(false)
+  const [quotaHistoryOpen, setQuotaHistoryOpen] = useState(false)
   const [exportProgress, setExportProgress] = useState<{
     current: number
     total: number
@@ -456,6 +473,14 @@ export function CommonLogsFilterBar<TData>(
       <Button
         variant='outline'
         size='sm'
+        onClick={() => setQuotaHistoryOpen(true)}
+      >
+        <History />
+        {t('Quota History')}
+      </Button>
+      <Button
+        variant='outline'
+        size='sm'
         onClick={handleExportByKey}
         disabled={isExporting || isExportingByKey}
       >
@@ -636,6 +661,16 @@ export function CommonLogsFilterBar<TData>(
           <CorrectionDialog
             open={correctionOpen}
             onOpenChange={setCorrectionOpen}
+          />
+        </Suspense>
+      )}
+      {quotaHistoryOpen && (
+        <Suspense fallback={null}>
+          <UserQuotaHistoryDrawer
+            open={quotaHistoryOpen}
+            onOpenChange={setQuotaHistoryOpen}
+            scope={isAdmin ? 'admin' : 'self'}
+            initialUsername={isAdmin ? filters.username : undefined}
           />
         </Suspense>
       )}

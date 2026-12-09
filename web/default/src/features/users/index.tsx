@@ -26,6 +26,7 @@ import { UsersMutateDrawer } from './components/users-mutate-drawer'
 import { UsersPrimaryButtons } from './components/users-primary-buttons'
 import { UsersProvider, useUsers } from './components/users-provider'
 import { UsersTable } from './components/users-table'
+import { UserQuotaHistoryDrawer } from './quota-history/user-quota-history-drawer'
 import { UserRouteRatiosDrawer } from './route-ratios/user-route-ratios-drawer'
 
 function UsersContent() {
@@ -59,6 +60,12 @@ function UsersContent() {
         open={open === 'route-ratios'}
         onOpenChange={(isOpen) => !isOpen && setOpen(null)}
         user={open === 'route-ratios' ? currentRow : null}
+      />
+      <UserQuotaHistoryDrawer
+        open={open === 'quota-history'}
+        onOpenChange={(isOpen) => !isOpen && setOpen(null)}
+        scope='admin'
+        user={open === 'quota-history' ? currentRow : null}
       />
     </>
   )

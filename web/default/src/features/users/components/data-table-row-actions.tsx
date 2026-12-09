@@ -29,6 +29,7 @@ import {
   Link2,
   CreditCard,
   Percent,
+  History,
 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -92,6 +93,11 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const handleRouteRatios = () => {
     setCurrentRow(user)
     setOpen('route-ratios')
+  }
+
+  const handleQuotaHistory = () => {
+    setCurrentRow(user)
+    setOpen('quota-history')
   }
 
   const handleManage = async (action: Exclude<ManageUserAction, 'delete'>) => {
@@ -166,6 +172,22 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           <Pencil />
         </TooltipTrigger>
         <TooltipContent>{t('Edit')}</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant='ghost'
+              size='icon-sm'
+              onClick={handleQuotaHistory}
+              aria-label={t('Quota History')}
+            />
+          }
+        >
+          <History />
+        </TooltipTrigger>
+        <TooltipContent>{t('Quota History')}</TooltipContent>
       </Tooltip>
 
       <DataTableRowActionMenu
@@ -244,6 +266,13 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           {t('Route Ratios')}
           <DropdownMenuShortcut>
             <Percent size={16} />
+          </DropdownMenuShortcut>
+        </DropdownMenuItem>
+
+        <DropdownMenuItem onSelect={handleQuotaHistory}>
+          {t('Quota History')}
+          <DropdownMenuShortcut>
+            <History size={16} />
           </DropdownMenuShortcut>
         </DropdownMenuItem>
 

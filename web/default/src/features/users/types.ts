@@ -150,3 +150,4 @@ export type UsersDialogType =
   | 'delete'
   | 'api-keys'
   | 'route-ratios'
+  | 'quota-history'

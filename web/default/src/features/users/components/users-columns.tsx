@@ -192,26 +192,47 @@ export function useUsersColumns(): ColumnDef<User>[] {
       header: t('Quota'),
       cell: ({ row }) => {
         const user = row.original
+        const deleted = isUserDeleted(user)
         const used = user.used_quota
         const remaining = user.quota
         const total = used + remaining
         const percentage = total > 0 ? (remaining / total) * 100 : 0
+        const openQuotaHistory = () => {
+          if (deleted) return
+          setCurrentRow(user)
+          setOpen('quota-history')
+        }
 
         if (total === 0) {
           return (
-            <StatusBadge
-              label={t('No Quota')}
-              variant='neutral'
-              copyable={false}
-              className='-ml-1.5'
-            />
+            <button
+              type='button'
+              disabled={deleted}
+              onClick={openQuotaHistory}
+              className='-ml-1.5 inline-flex cursor-pointer disabled:cursor-default'
+              aria-label={t('Quota History')}
+            >
+              <StatusBadge
+                label={t('No Quota')}
+                variant='neutral'
+                copyable={false}
+              />
+            </button>
           )
         }
 
         return (
           <Tooltip>
             <TooltipTrigger
-              render={<div className='w-[150px] cursor-help space-y-1' />}
+              render={
+                <button
+                  type='button'
+                  disabled={deleted}
+                  onClick={openQuotaHistory}
+                  className='hover:bg-muted/60 -mx-1.5 w-[162px] cursor-pointer space-y-1 rounded-md px-1.5 py-1 text-left transition-colors disabled:cursor-default disabled:hover:bg-transparent'
+                  aria-label={t('Quota History')}
+                />
+              }
             >
               <div className='flex justify-between text-xs'>
                 <span className='font-medium tabular-nums'>
@@ -240,6 +261,11 @@ export function useUsersColumns(): ColumnDef<User>[] {
                 <div>
                   {t('Percentage:')} {percentage.toFixed(1)}%
                 </div>
+                {!deleted && (
+                  <div className='text-primary-foreground/80 border-t border-current/15 pt-1'>
+                    {t('Click to view quota history')}
+                  </div>
+                )}
               </div>
             </TooltipContent>
           </Tooltip>

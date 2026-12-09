@@ -698,4 +698,10 @@ export const STATIC_I18N_KEYS = [
   'Please select a target route line',
   'Enter 0 for no automatic restore, or 1 to 1440 minutes',
   'Choose different source and target lines',
+
+  // User quota history
+  '90 Days',
+  'Quota Added',
+  'Quota Subtracted',
+  'Quota Overridden',
 ] as const
