@@ -16,10 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useState, useCallback } from 'react'
 import i18next from 'i18next'
+import { useCallback, useRef, useState } from 'react'
 import { toast } from 'sonner'
+
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+
 import { generateAccessToken } from '../api'
 
 // ============================================================================
@@ -29,13 +31,19 @@ import { generateAccessToken } from '../api'
 export function useAccessToken() {
   const [token, setToken] = useState<string>('')
   const [generating, setGenerating] = useState(false)
+  const requestIdRef = useRef(0)
   const { copyToClipboard } = useCopyToClipboard({ notify: false })
 
   // Generate new access token
   const generate = useCallback(async (): Promise<boolean> => {
+    const requestId = ++requestIdRef.current
     try {
       setGenerating(true)
       const response = await generateAccessToken()
+
+      if (requestId !== requestIdRef.current) {
+        return false
+      }
 
       if (response.success && response.data) {
         setToken(response.data)
@@ -47,18 +55,30 @@ export function useAccessToken() {
       toast.error(response.message || i18next.t('Failed to generate token'))
       return false
     } catch (error) {
+      if (requestId !== requestIdRef.current) {
+        return false
+      }
       // eslint-disable-next-line no-console
       console.error('Failed to generate token:', error)
       toast.error(i18next.t('Failed to generate token'))
       return false
     } finally {
-      setGenerating(false)
+      if (requestId === requestIdRef.current) {
+        setGenerating(false)
+      }
     }
   }, [copyToClipboard])
+
+  const reset = useCallback(() => {
+    requestIdRef.current += 1
+    setToken('')
+    setGenerating(false)
+  }, [])
 
   return {
     token,
     generating,
     generate,
+    reset,
   }
 }

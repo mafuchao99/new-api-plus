@@ -16,14 +16,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { AlertTriangle, KeyRound, Loader2, RefreshCw } from 'lucide-react'
 import { useEffect } from 'react'
-import { RefreshCw, Loader2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
+
+import { CopyButton } from '@/components/copy-button'
+import { Dialog } from '@/components/dialog'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { CopyButton } from '@/components/copy-button'
-import { Dialog } from '@/components/dialog'
+
 import { useAccessToken } from '../../hooks'
 
 // ============================================================================
@@ -35,24 +38,27 @@ interface AccessTokenDialogProps {
   onOpenChange: (open: boolean) => void
 }
 
-export function AccessTokenDialog({
-  open,
-  onOpenChange,
-}: AccessTokenDialogProps) {
+export function AccessTokenDialog(props: AccessTokenDialogProps) {
   const { t } = useTranslation()
-  const { token, generating, generate } = useAccessToken()
+  const { token, generating, generate, reset } = useAccessToken()
 
-  // Auto-generate token when dialog opens if no token exists
   useEffect(() => {
-    if (open && !token) {
-      generate()
+    if (!props.open) {
+      reset()
     }
-  }, [open, token, generate])
+  }, [props.open, reset])
+
+  const hasToken = Boolean(token)
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && generating) return
+    props.onOpenChange(nextOpen)
+  }
 
   return (
     <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
+      open={props.open}
+      onOpenChange={handleOpenChange}
       title={t('Access Token')}
       description={t(
         "Your system access token for API authentication. Keep it secure and don't share it with others."
@@ -61,56 +67,99 @@ export function AccessTokenDialog({
       contentHeight='auto'
       bodyClassName='space-y-4'
       footer={
-        <>
-          <Button
-            type='button'
-            variant='outline'
-            onClick={() => onOpenChange(false)}
-          >
-            {t('Close')}
-          </Button>
-          <Button
-            type='button'
-            onClick={generate}
-            disabled={generating}
-            className='gap-2'
-          >
-            {generating ? (
-              <Loader2 className='h-4 w-4 animate-spin' />
-            ) : (
-              <RefreshCw className='h-4 w-4' />
-            )}
-            {generating ? t('Generating...') : t('Regenerate')}
-          </Button>
-        </>
+        hasToken ? (
+          <>
+            <Button
+              type='button'
+              variant='outline'
+              onClick={generate}
+              disabled={generating}
+              className='gap-2'
+            >
+              {generating ? (
+                <Loader2 className='h-4 w-4 animate-spin' />
+              ) : (
+                <RefreshCw className='h-4 w-4' />
+              )}
+              {generating ? t('Generating...') : t('Regenerate')}
+            </Button>
+            <Button
+              type='button'
+              onClick={() => handleOpenChange(false)}
+              disabled={generating}
+            >
+              {t('Close')}
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button
+              type='button'
+              variant='outline'
+              onClick={() => handleOpenChange(false)}
+              disabled={generating}
+            >
+              {t('Cancel')}
+            </Button>
+            <Button
+              type='button'
+              variant='destructive'
+              onClick={generate}
+              disabled={generating}
+              className='gap-2'
+            >
+              {generating ? (
+                <Loader2 className='h-4 w-4 animate-spin' />
+              ) : (
+                <KeyRound className='h-4 w-4' />
+              )}
+              {generating ? t('Generating...') : t('Generate New Token')}
+            </Button>
+          </>
+        )
       }
     >
-      <div className='my-6 space-y-4'>
-        <div className='space-y-2'>
-          <Label htmlFor='token'>{t('Token')}</Label>
-          <div className='flex gap-2'>
-            <Input
-              id='token'
-              type='text'
-              value={token}
-              readOnly
-              className='font-mono text-xs'
-              placeholder={t('Click "Generate" to create a token')}
-            />
-            <CopyButton
-              value={token}
-              variant='outline'
-              className='size-9'
-              iconClassName='size-4'
-              tooltip={t('Copy token')}
-              aria-label={t('Copy token')}
-            />
+      {hasToken ? (
+        <div className='my-2 space-y-4'>
+          <div className='space-y-2'>
+            <Label htmlFor='token'>{t('Token')}</Label>
+            <div className='flex gap-2'>
+              <Input
+                id='token'
+                type='text'
+                value={token}
+                readOnly
+                className='font-mono text-xs'
+              />
+              <CopyButton
+                value={token}
+                variant='outline'
+                className='size-9'
+                iconClassName='size-4'
+                tooltip={t('Copy token')}
+                aria-label={t('Copy token')}
+              />
+            </div>
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Save this token now. For security reasons, it will not be shown again after closing this dialog.'
+              )}
+            </p>
           </div>
-          <p className='text-muted-foreground text-xs'>
-            {t('Use this token for API authentication')}
-          </p>
         </div>
-      </div>
+      ) : (
+        <div className='my-2 space-y-3'>
+          <Alert className='border-amber-500/40 bg-amber-500/5 text-amber-800 dark:text-amber-200'>
+            <AlertTriangle className='h-4 w-4' aria-hidden='true' />
+            <AlertTitle>{t('Existing tokens cannot be viewed')}</AlertTitle>
+            <AlertDescription className='text-amber-700/90 dark:text-amber-200/80'>
+              {t(
+                'Generating a new access token will immediately invalidate your previous token. Close this dialog if you want to keep using your existing token.'
+              )}
+            </AlertDescription>
+          </Alert>
+        </div>
+      )}
     </Dialog>
   )
 }
