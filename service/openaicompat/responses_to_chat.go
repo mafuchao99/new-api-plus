@@ -69,8 +69,15 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 	}
 
 	finishReason := "stop"
-	if len(toolCalls) > 0 {
-		finishReason = "tool_calls"
+	switch resp.IncompleteReason() {
+	case "max_output_tokens":
+		finishReason = "length"
+	case "content_filter":
+		finishReason = "content_filter"
+	default:
+		if len(toolCalls) > 0 {
+			finishReason = "tool_calls"
+		}
 	}
 
 	msg := dto.Message{

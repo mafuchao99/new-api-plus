@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/samber/lo"
 )
 
@@ -81,10 +83,20 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 		return nil, errors.New("model is required")
 	}
 	if lo.FromPtrOr(req.N, 1) > 1 {
-		return nil, fmt.Errorf("n>1 is not supported in responses compatibility mode")
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("n>1 is not supported in responses compatibility mode"),
+			types.ErrorCodeInvalidRequest,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
 	}
 	if dto.HasLegacyFunctions(req) {
-		return nil, fmt.Errorf("legacy functions/function_call are not supported in responses compatibility mode; use tools instead")
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("legacy functions/function_call are not supported in responses compatibility mode; use tools instead"),
+			types.ErrorCodeInvalidRequest,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
 	}
 
 	var instructionsParts []string

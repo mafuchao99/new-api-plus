@@ -3,6 +3,7 @@ package dto
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/types"
@@ -354,7 +355,18 @@ func (o *OpenAIResponsesResponse) GetSize() string {
 }
 
 type IncompleteDetails struct {
-	Reasoning string `json:"reasoning"`
+	Reason    string `json:"reason,omitempty"`
+	Reasoning string `json:"reasoning,omitempty"`
+}
+
+func (o *OpenAIResponsesResponse) IncompleteReason() string {
+	if o == nil || o.IncompleteDetails == nil {
+		return ""
+	}
+	if r := strings.TrimSpace(o.IncompleteDetails.Reason); r != "" {
+		return r
+	}
+	return strings.TrimSpace(o.IncompleteDetails.Reasoning)
 }
 
 type ResponsesOutput struct {

@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -38,9 +40,25 @@ func shouldRouteChatToResponses(c *gin.Context, info *relaycommon.RelayInfo, has
 	if info == nil {
 		return false, nil
 	}
-	// Advanced custom channels with an explicit Chat->Responses route perform the
-	// conversion inside their own adaptor; avoid double-converting or rejecting them.
-	if advancedCustomHandlesChatToResponses(c, info) {
+	// Advanced custom channels define their own per-path converter. Never let
+	// global Chat->Responses policy double-convert an explicit Responses route or
+	// send a Responses body to a Chat-only upstream URL.
+	if info.ChannelType == constant.ChannelTypeAdvancedCustom {
+		if advancedCustomHandlesChatToResponses(c, info) {
+			return false, nil
+		}
+		if hasTools && dto.RequiresResponsesForToolCalls(info.UpstreamModelName, effectiveEffort) {
+			baseModel := dto.CanonicalGPT6Model(info.UpstreamModelName)
+			if baseModel == "" {
+				baseModel = info.UpstreamModelName
+			}
+			return false, types.NewErrorWithStatusCode(
+				fmt.Errorf("%s requires the Responses API for tool calls, which this advanced custom route does not support", baseModel),
+				types.ErrorCodeInvalidRequest,
+				http.StatusBadRequest,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
 		return false, nil
 	}
 	if service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) ||
@@ -71,89 +89,210 @@ func shouldRouteChatToResponses(c *gin.Context, info *relaycommon.RelayInfo, has
 	}
 }
 
-func finalizeGPT6ResponsesJSONAfterOverride(jsonData []byte, info *relaycommon.RelayInfo) ([]byte, *types.NewAPIError) {
-	var req dto.OpenAIResponsesRequest
-	if err := common.Unmarshal(jsonData, &req); err != nil {
-		return jsonData, nil
+func isNonEmptyJSONArrayOrValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("[]"))
+}
+
+// previewChatRoutingAfterOverride evaluates ParamOverride on a temporary copy
+// of the Chat request so routing uses the effective model, tools, and
+// reasoning_effort without applying ParamOverride twice to the outbound body.
+func previewChatRoutingAfterOverride(info *relaycommon.RelayInfo, req *dto.GeneralOpenAIRequest) (model string, hasTools bool, effort string, apiErr *types.NewAPIError) {
+	model = info.UpstreamModelName
+	hasTools = dto.HasChatToolDefinitions(req)
+	effort = strings.TrimSpace(req.ReasoningEffort)
+	if effort == "" {
+		effort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(model)
 	}
-	rawEffort, logEffort := dto.ResolveResponsesEffectiveReasoningEffort(&req)
-	if dto.IsOpenAIGPT6Model(req.Model) {
-		if req.Reasoning != nil {
-			if err := dto.ValidateGPT6ReasoningEffort(req.Model, req.Reasoning.Effort); err != nil {
+	if info == nil || len(info.ParamOverride) == 0 || req == nil {
+		return model, hasTools, effort, nil
+	}
+
+	raw, err := common.Marshal(req)
+	if err != nil {
+		return model, hasTools, effort, nil
+	}
+	overridden, err := relaycommon.ApplyParamOverrideWithRelayInfo(raw, info)
+	if err != nil {
+		return "", false, "", newAPIErrorFromParamOverride(err)
+	}
+	var payload map[string]json.RawMessage
+	if err := common.Unmarshal(overridden, &payload); err != nil {
+		return "", false, "", types.NewErrorWithStatusCode(
+			fmt.Errorf("invalid JSON after param override: %w", err),
+			types.ErrorCodeChannelParamOverrideInvalid,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+
+	if rawModel, ok := payload["model"]; ok {
+		var m string
+		if err := common.Unmarshal(rawModel, &m); err == nil && strings.TrimSpace(m) != "" {
+			model = strings.TrimSpace(m)
+		}
+	}
+	hasTools = isNonEmptyJSONArrayOrValue(payload["tools"]) ||
+		isNonEmptyJSONArrayOrValue(payload["functions"]) ||
+		isNonEmptyJSONArrayOrValue(payload["function_call"])
+
+	effort = ""
+	if rawEffort, ok := payload["reasoning_effort"]; ok {
+		trimmed := bytes.TrimSpace(rawEffort)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var e string
+			if err := common.Unmarshal(trimmed, &e); err == nil {
+				effort = strings.TrimSpace(e)
+			}
+		}
+	}
+	if effort == "" {
+		effort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(model)
+	}
+	return model, hasTools, effort, nil
+}
+
+func finalizeGPT6ResponsesJSONAfterOverride(jsonData []byte, info *relaycommon.RelayInfo) ([]byte, *types.NewAPIError) {
+	var payload map[string]json.RawMessage
+	if err := common.Unmarshal(jsonData, &payload); err != nil {
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("invalid responses JSON after param override: %w", err),
+			types.ErrorCodeChannelParamOverrideInvalid,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+
+	var model string
+	if rawModel, ok := payload["model"]; ok {
+		_ = common.Unmarshal(rawModel, &model)
+	}
+
+	var reasoningPtr *dto.Reasoning
+	if rawReasoning, ok := payload["reasoning"]; ok {
+		trimmed := bytes.TrimSpace(rawReasoning)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var r dto.Reasoning
+			if err := common.Unmarshal(trimmed, &r); err != nil {
+				return nil, types.NewErrorWithStatusCode(
+					fmt.Errorf("invalid reasoning field after param override: %w", err),
+					types.ErrorCodeChannelParamOverrideInvalid,
+					http.StatusBadRequest,
+					types.ErrOptionWithSkipRetry(),
+				)
+			}
+			reasoningPtr = &r
+		}
+	}
+
+	rawEffort, logEffort := dto.ResolveResponsesEffectiveReasoningEffort(&dto.OpenAIResponsesRequest{
+		Model:     model,
+		Reasoning: reasoningPtr,
+		Input:     payload["input"],
+	})
+	if dto.IsOpenAIGPT6Model(model) {
+		if reasoningPtr != nil {
+			if err := dto.ValidateGPT6ReasoningEffort(model, reasoningPtr.Effort); err != nil {
 				return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 			}
 		}
-		if err := dto.ValidateGPT6ReasoningEffort(req.Model, rawEffort); err != nil {
+		if err := dto.ValidateGPT6ReasoningEffort(model, rawEffort); err != nil {
 			return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 		}
 		if !strings.EqualFold(rawEffort, "none") {
-			var payload map[string]json.RawMessage
-			if err := common.Unmarshal(jsonData, &payload); err == nil {
-				changed := false
-				for _, key := range []string{"temperature", "top_p", "top_logprobs"} {
-					if _, exists := payload[key]; exists {
-						delete(payload, key)
-						changed = true
-					}
+			changed := false
+			for _, key := range []string{"temperature", "top_p", "logprobs", "top_logprobs"} {
+				if _, exists := payload[key]; exists {
+					delete(payload, key)
+					changed = true
 				}
-				if inc, exists := payload["include"]; exists {
-					cleaned := dto.StripGPT6ResponsesLogprobsInclude(inc)
-					if string(cleaned) != string(inc) {
-						if len(cleaned) == 0 {
-							delete(payload, "include")
-						} else {
-							payload["include"] = cleaned
-						}
-						changed = true
+			}
+			if inc, exists := payload["include"]; exists {
+				cleaned := dto.StripGPT6ResponsesLogprobsInclude(inc)
+				if string(cleaned) != string(inc) {
+					if len(cleaned) == 0 {
+						delete(payload, "include")
+					} else {
+						payload["include"] = cleaned
 					}
+					changed = true
 				}
-				if changed {
-					if encoded, err := common.Marshal(payload); err == nil {
-						jsonData = encoded
-					}
+			}
+			if changed {
+				encoded, err := common.Marshal(payload)
+				if err != nil {
+					return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 				}
+				jsonData = encoded
 			}
 		}
 	}
-	if info != nil && logEffort != "" {
+	if info != nil {
 		info.ReasoningEffort = logEffort
 	}
 	return jsonData, nil
 }
 
 func finalizeGPT6ChatJSONAfterOverride(jsonData []byte, info *relaycommon.RelayInfo) ([]byte, *types.NewAPIError) {
-	var req dto.GeneralOpenAIRequest
-	if err := common.Unmarshal(jsonData, &req); err != nil {
-		return jsonData, nil
+	var payload map[string]json.RawMessage
+	if err := common.Unmarshal(jsonData, &payload); err != nil {
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("invalid chat JSON after param override: %w", err),
+			types.ErrorCodeChannelParamOverrideInvalid,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
 	}
-	if info != nil && info.ChannelType != constant.ChannelTypeOpenRouter && dto.IsOpenAIGPT6Model(req.Model) {
-		if err := dto.ValidateGPT6ReasoningEffort(req.Model, req.ReasoningEffort); err != nil {
+
+	var model string
+	if rawModel, ok := payload["model"]; ok {
+		_ = common.Unmarshal(rawModel, &model)
+	}
+
+	var reasoningEffort string
+	if rawEffort, ok := payload["reasoning_effort"]; ok {
+		trimmed := bytes.TrimSpace(rawEffort)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			if err := common.Unmarshal(trimmed, &reasoningEffort); err != nil {
+				return nil, types.NewErrorWithStatusCode(
+					fmt.Errorf("invalid reasoning_effort field after param override: %w", err),
+					types.ErrorCodeChannelParamOverrideInvalid,
+					http.StatusBadRequest,
+					types.ErrOptionWithSkipRetry(),
+				)
+			}
+		}
+	}
+
+	if info != nil && info.ChannelType != constant.ChannelTypeOpenRouter && dto.IsOpenAIGPT6Model(model) {
+		if err := dto.ValidateGPT6ReasoningEffort(model, reasoningEffort); err != nil {
 			return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 		}
-		if !strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "none") {
-			var payload map[string]json.RawMessage
-			if err := common.Unmarshal(jsonData, &payload); err == nil {
-				changed := false
-				for _, key := range []string{"temperature", "top_p", "logprobs", "top_logprobs"} {
-					if _, exists := payload[key]; exists {
-						delete(payload, key)
-						changed = true
-					}
+		if !strings.EqualFold(strings.TrimSpace(reasoningEffort), "none") {
+			changed := false
+			for _, key := range []string{"temperature", "top_p", "logprobs", "top_logprobs"} {
+				if _, exists := payload[key]; exists {
+					delete(payload, key)
+					changed = true
 				}
-				if changed {
-					if encoded, err := common.Marshal(payload); err == nil {
-						jsonData = encoded
-					}
+			}
+			if changed {
+				encoded, err := common.Marshal(payload)
+				if err != nil {
+					return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 				}
+				jsonData = encoded
 			}
 		}
 	}
 	if info != nil {
-		if eff := strings.TrimSpace(req.ReasoningEffort); eff != "" {
-			info.ReasoningEffort = eff
-		}
+		info.ReasoningEffort = strings.TrimSpace(reasoningEffort)
 	}
 	return jsonData, nil
+}
+
+func isSystemOrDeveloperRole(role string) bool {
+	return role == "system" || role == "developer"
 }
 
 func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest) {
@@ -168,7 +307,7 @@ func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, requ
 
 	containSystemPrompt := false
 	for _, message := range request.Messages {
-		if message.Role == systemRole {
+		if isSystemOrDeveloperRole(message.Role) {
 			containSystemPrompt = true
 			break
 		}
@@ -188,7 +327,7 @@ func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, requ
 
 	common.SetContextKey(c, constant.ContextKeySystemPromptOverride, true)
 	for i, message := range request.Messages {
-		if message.Role != systemRole {
+		if !isSystemOrDeveloperRole(message.Role) {
 			continue
 		}
 		if message.IsStringContent() {

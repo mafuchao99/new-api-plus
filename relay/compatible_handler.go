@@ -75,11 +75,28 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	if info.RelayMode == relayconstant.RelayModeChatCompletions &&
 		!passThroughGlobal &&
 		!info.ChannelSetting.PassThroughBodyEnabled {
+		routeModel := info.UpstreamModelName
+		hasTools := dto.HasChatToolDefinitions(request)
 		effectiveEffort := strings.TrimSpace(request.ReasoningEffort)
 		if effectiveEffort == "" {
-			effectiveEffort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName)
+			effectiveEffort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(routeModel)
 		}
-		useResponses, routeErr := shouldRouteChatToResponses(c, info, dto.HasChatToolDefinitions(request), effectiveEffort)
+		if len(info.ParamOverride) > 0 && !advancedCustomHandlesChatToResponses(c, info) {
+			var previewErr *types.NewAPIError
+			routeModel, hasTools, effectiveEffort, previewErr = previewChatRoutingAfterOverride(info, request)
+			if previewErr != nil {
+				return previewErr
+			}
+		}
+		routeInfo := info
+		if routeModel != "" && routeModel != info.UpstreamModelName && info.ChannelMeta != nil {
+			metaCopy := *info.ChannelMeta
+			metaCopy.UpstreamModelName = routeModel
+			infoCopy := *info
+			infoCopy.ChannelMeta = &metaCopy
+			routeInfo = &infoCopy
+		}
+		useResponses, routeErr := shouldRouteChatToResponses(c, routeInfo, hasTools, effectiveEffort)
 		if routeErr != nil {
 			return routeErr
 		}
@@ -120,6 +137,11 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		}
 		requestBody = common.ReaderOnly(storage)
 	} else {
+		// Advanced custom Chat->Responses converts directly to OpenAIResponsesRequest
+		// inside ConvertOpenAIRequest, so inject ChannelSetting.SystemPrompt beforehand.
+		if advancedCustomHandlesChatToResponses(c, info) {
+			applySystemPromptIfNeeded(c, info, request)
+		}
 		convertedRequest, err := adaptor.ConvertOpenAIRequest(c, info, request)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
@@ -186,7 +208,12 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				return newAPIErrorFromParamOverride(err)
 			}
 			var overrideErr *types.NewAPIError
-			jsonData, overrideErr = finalizeGPT6ChatJSONAfterOverride(jsonData, info)
+			switch convertedRequest.(type) {
+			case dto.OpenAIResponsesRequest, *dto.OpenAIResponsesRequest:
+				jsonData, overrideErr = finalizeGPT6ResponsesJSONAfterOverride(jsonData, info)
+			default:
+				jsonData, overrideErr = finalizeGPT6ChatJSONAfterOverride(jsonData, info)
+			}
 			if overrideErr != nil {
 				return overrideErr
 			}

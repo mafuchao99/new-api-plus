@@ -2,24 +2,43 @@ package openaicompat
 
 import (
 	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestChatCompletionsRequestToResponsesRequestGPT6Rules(t *testing.T) {
-	t.Run("rejects legacy functions to avoid silent tool loss", func(t *testing.T) {
-		_, err := ChatCompletionsRequestToResponsesRequest(&dto.GeneralOpenAIRequest{
-			Model: "gpt-6.3-astra",
-			Messages: []dto.Message{
-				{Role: "user", Content: "ping"},
+	t.Run("rejects legacy functions, function_call, and n>1 with 400 SkipRetry", func(t *testing.T) {
+		nTwo := 2
+		cases := []*dto.GeneralOpenAIRequest{
+			{
+				Model:     "gpt-6.3-astra",
+				Messages:  []dto.Message{{Role: "user", Content: "ping"}},
+				Functions: json.RawMessage(`[{"name":"ping","parameters":{"type":"object"}}]`),
 			},
-			Functions: json.RawMessage(`[{"name":"ping","parameters":{"type":"object"}}]`),
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "legacy functions")
+			{
+				Model:        "gpt-6.3-astra",
+				Messages:     []dto.Message{{Role: "user", Content: "ping"}},
+				FunctionCall: json.RawMessage(`"auto"`),
+			},
+			{
+				Model:    "gpt-6.3-astra",
+				Messages: []dto.Message{{Role: "user", Content: "ping"}},
+				N:        &nTwo,
+			},
+		}
+		for _, req := range cases {
+			_, err := ChatCompletionsRequestToResponsesRequest(req)
+			require.Error(t, err)
+			var apiErr *types.NewAPIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			assert.True(t, types.IsSkipRetryError(apiErr))
+		}
 	})
 
 	t.Run("converts tools and reasoning effort max", func(t *testing.T) {
@@ -197,5 +216,31 @@ func TestResponsesResponseToChatCompletionsMixedOutputAndCacheWriteUsage(t *test
 		assert.Equal(t, 40, usage.PromptTokensDetails.CachedCreationTokens)
 		assert.Equal(t, 40, usage.PromptTokensDetails.CacheWriteTokens)
 		assert.Equal(t, 40, usage.PromptTokensDetails.CacheCreationTokensTotal())
+	})
+
+	t.Run("maps incomplete_details reason to length and content_filter", func(t *testing.T) {
+		for _, tc := range []struct {
+			reason     string
+			wantFinish string
+		}{
+			{reason: "max_output_tokens", wantFinish: "length"},
+			{reason: "content_filter", wantFinish: "content_filter"},
+		} {
+			chatResp, _, err := ResponsesResponseToChatCompletionsResponse(&dto.OpenAIResponsesResponse{
+				Model:             "gpt-6.3-astra",
+				Status:            json.RawMessage(`"incomplete"`),
+				IncompleteDetails: &dto.IncompleteDetails{Reason: tc.reason},
+				Output: []dto.ResponsesOutput{
+					{
+						Type:    "message",
+						Role:    "assistant",
+						Content: []dto.ResponsesOutputContent{{Type: "output_text", Text: "partial"}},
+					},
+				},
+			}, "chatcmpl_inc")
+			require.NoError(t, err)
+			require.Len(t, chatResp.Choices, 1)
+			assert.Equal(t, tc.wantFinish, chatResp.Choices[0].FinishReason)
+		}
 	})
 }

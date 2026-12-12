@@ -441,7 +441,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 
 		case "response.function_call_arguments.done":
 
-		case "response.completed":
+		case "response.completed", "response.incomplete", "response.done":
 			if streamResp.Response != nil {
 				if streamResp.Response.Model != "" {
 					model = streamResp.Response.Model
@@ -449,7 +449,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				if streamResp.Response.CreatedAt != 0 {
 					createAt = int64(streamResp.Response.CreatedAt)
 				}
-				if streamResp.Response.Usage != nil {
+				if streamResp.Response.Usage != nil && !sentStop {
 					if streamResp.Response.Usage.InputTokens != 0 {
 						usage.PromptTokens = streamResp.Response.Usage.InputTokens
 						usage.InputTokens = streamResp.Response.Usage.InputTokens
@@ -485,10 +485,20 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 					info.ClaudeConvertInfo.Usage = usage
 				}
 				finishReason := "stop"
-				if sawToolCall {
-					finishReason = "tool_calls"
+				switch streamResp.Response.IncompleteReason() {
+				case "max_output_tokens":
+					finishReason = "length"
+				case "content_filter":
+					finishReason = "content_filter"
+				default:
+					if sawToolCall {
+						finishReason = "tool_calls"
+					}
 				}
 				stop := helper.GenerateStopResponse(responseId, createAt, model, finishReason)
+				if info.RelayFormat == types.RelayFormatClaude {
+					stop.Usage = usage
+				}
 				if !sendChatChunk(stop) {
 					sr.Stop(streamErr)
 					return
@@ -534,6 +544,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			finishReason = "tool_calls"
 		}
 		stop := helper.GenerateStopResponse(responseId, createAt, model, finishReason)
+		if info.RelayFormat == types.RelayFormatClaude {
+			stop.Usage = usage
+		}
 		if !sendChatChunk(stop) {
 			return nil, streamErr
 		}

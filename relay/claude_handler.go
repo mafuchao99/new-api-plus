@@ -195,6 +195,16 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			if err != nil {
 				return newAPIErrorFromParamOverride(err)
 			}
+			var overrideErr *types.NewAPIError
+			switch convertedRequest.(type) {
+			case *dto.GeneralOpenAIRequest, dto.GeneralOpenAIRequest:
+				jsonData, overrideErr = finalizeGPT6ChatJSONAfterOverride(jsonData, info)
+			case dto.OpenAIResponsesRequest, *dto.OpenAIResponsesRequest:
+				jsonData, overrideErr = finalizeGPT6ResponsesJSONAfterOverride(jsonData, info)
+			}
+			if overrideErr != nil {
+				return overrideErr
+			}
 		}
 
 		logger.LogDebug(c, "requestBody: %s", jsonData)
