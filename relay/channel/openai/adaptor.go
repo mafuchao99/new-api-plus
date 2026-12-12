@@ -314,18 +314,26 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	isOModel := dto.IsOpenAIReasoningOModel(info.UpstreamModelName)
 	isGPT5Model := dto.IsOpenAIGPT5Model(info.UpstreamModelName)
 	isGPT6Model := dto.IsOpenAIGPT6Model(info.UpstreamModelName)
-	if isOModel || isGPT5Model || isGPT6Model {
+	if info.ChannelType != constant.ChannelTypeOpenRouter && (isOModel || isGPT5Model || isGPT6Model) {
 		if lo.FromPtrOr(request.MaxCompletionTokens, uint(0)) == 0 && lo.FromPtrOr(request.MaxTokens, uint(0)) != 0 {
 			request.MaxCompletionTokens = request.MaxTokens
 			request.MaxTokens = nil
 		}
 
-		// 转换模型推理力度后缀
+		// 转换模型推理力度后缀（后缀作为缺省值，不覆盖客户端显式指定的 reasoning_effort）
 		effort, originModel := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName)
 		if effort != "" {
-			request.ReasoningEffort = effort
+			if strings.TrimSpace(request.ReasoningEffort) == "" {
+				request.ReasoningEffort = effort
+			}
 			info.UpstreamModelName = originModel
 			request.Model = originModel
+		}
+
+		if isGPT6Model {
+			if err := dto.ValidateGPT6ReasoningEffort(info.UpstreamModelName, request.ReasoningEffort); err != nil {
+				return nil, err
+			}
 		}
 
 		if isOModel {
@@ -338,6 +346,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 			request.Temperature = nil
 			request.TopP = nil
 			request.LogProbs = nil
+			request.TopLogProbs = nil
 		}
 
 		info.ReasoningEffort = request.ReasoningEffort
@@ -590,14 +599,14 @@ func detectImageMimeType(filename string) string {
 }
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
-	//  转换模型推理力度后缀
+	// 转换模型推理力度后缀（后缀作为缺省值，不覆盖显式 effort 或 experimental.persistent）
 	effort, originModel := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(request.Model)
 	if effort != "" {
 		if request.Reasoning == nil {
 			request.Reasoning = &dto.Reasoning{
 				Effort: effort,
 			}
-		} else {
+		} else if strings.TrimSpace(request.Reasoning.Effort) == "" && !request.Reasoning.HasExperimentalPersistent() {
 			request.Reasoning.Effort = effort
 		}
 		request.Model = originModel
@@ -605,18 +614,26 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 			info.UpstreamModelName = originModel
 		}
 	}
+
+	rawEffort, logEffort := dto.ResolveResponsesEffectiveReasoningEffort(&request)
 	if dto.IsOpenAIGPT6Model(request.Model) {
-		reasoningEffort := ""
 		if request.Reasoning != nil {
-			reasoningEffort = strings.TrimSpace(request.Reasoning.Effort)
+			if err := dto.ValidateGPT6ReasoningEffort(request.Model, request.Reasoning.Effort); err != nil {
+				return nil, err
+			}
 		}
-		if !strings.EqualFold(reasoningEffort, "none") {
+		if err := dto.ValidateGPT6ReasoningEffort(request.Model, rawEffort); err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(rawEffort, "none") {
 			request.Temperature = nil
 			request.TopP = nil
+			request.TopLogProbs = nil
+			request.Include = dto.StripGPT6ResponsesLogprobsInclude(request.Include)
 		}
 	}
-	if info != nil && request.Reasoning != nil && request.Reasoning.Effort != "" {
-		info.ReasoningEffort = request.Reasoning.Effort
+	if info != nil && logEffort != "" {
+		info.ReasoningEffort = logEffort
 	}
 	return request, nil
 }

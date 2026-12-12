@@ -28,20 +28,38 @@ func TrimEffortSuffixWithSuffixes(modelName string, suffixes []string) (string, 
 }
 
 func ParseOpenAIReasoningEffortFromModelSuffix(modelName string) (string, string) {
-	baseModel, effort, ok := TrimEffortSuffixWithSuffixes(modelName, OpenAIEffortSuffixes)
-	if ok {
-		return effort, baseModel
+	lowerModel := strings.ToLower(modelName)
+	for _, suffix := range OpenAIEffortSuffixes {
+		if strings.HasSuffix(lowerModel, suffix) {
+			return strings.TrimPrefix(suffix, "-"), modelName[:len(modelName)-len(suffix)]
+		}
 	}
 	// GPT-5.6 and GPT-6.x support -max as a reasoning effort suffix.
-	// Guard by model family so real model IDs ending with -max (e.g. gpt-5.1-codex-max, qwen-max) are preserved.
-	if strings.HasSuffix(modelName, "-max") {
-		candidate := strings.TrimSuffix(modelName, "-max")
-		lower := strings.ToLower(strings.TrimSpace(candidate))
-		if strings.HasPrefix(lower, "gpt-5.6") || strings.HasPrefix(lower, "gpt-6") {
+	// Guard by normalized model family so real model IDs ending with -max
+	// (e.g. gpt-5.1-codex-max, qwen-max, gpt-60-custom-max) are preserved.
+	if strings.HasSuffix(lowerModel, "-max") {
+		candidate := modelName[:len(modelName)-len("-max")]
+		normalized := strings.TrimSpace(strings.ToLower(candidate))
+		if idx := strings.LastIndexByte(normalized, '/'); idx >= 0 {
+			normalized = normalized[idx+1:]
+		}
+		normalized = strings.ReplaceAll(normalized, "_", "-")
+		if hasModelFamilyPrefix(normalized, "gpt-5.6") || hasModelFamilyPrefix(normalized, "gpt-6") {
 			return "max", candidate
 		}
 	}
 	return "", modelName
+}
+
+func hasModelFamilyPrefix(normalized, prefix string) bool {
+	if !strings.HasPrefix(normalized, prefix) {
+		return false
+	}
+	if len(normalized) == len(prefix) {
+		return true
+	}
+	next := normalized[len(prefix)]
+	return next == '-' || next == '.'
 }
 
 func ParseDeepSeekV4ThinkingSuffix(modelName string) (baseModel string, thinkingType string, effort string, ok bool) {

@@ -83,6 +83,9 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 	if lo.FromPtrOr(req.N, 1) > 1 {
 		return nil, fmt.Errorf("n>1 is not supported in responses compatibility mode")
 	}
+	if dto.HasLegacyFunctions(req) {
+		return nil, fmt.Errorf("legacy functions/function_call are not supported in responses compatibility mode; use tools instead")
+	}
 
 	var instructionsParts []string
 	inputItems := make([]map[string]any, 0, len(req.Messages))
@@ -392,10 +395,13 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 	}
 
 	if req.ReasoningEffort != "" {
-		out.Reasoning = &dto.Reasoning{
-			Effort:  req.ReasoningEffort,
-			Summary: "detailed",
+		reasoningCfg := &dto.Reasoning{
+			Effort: req.ReasoningEffort,
 		}
+		if !strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "none") {
+			reasoningCfg.Summary = "detailed"
+		}
+		out.Reasoning = reasoningCfg
 	}
 
 	return out, nil

@@ -97,16 +97,14 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 		request.Instructions = json.RawMessage(`""`)
 	}
 
-	if isCompact {
-		return request, nil
-	}
+	// 转换模型推理力度后缀（对普通 Responses 和 Compact 均生效；后缀作为缺省值，不覆盖显式配置）
 	effort, originModel := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(request.Model)
 	if effort != "" {
 		if request.Reasoning == nil {
 			request.Reasoning = &dto.Reasoning{
 				Effort: effort,
 			}
-		} else {
+		} else if strings.TrimSpace(request.Reasoning.Effort) == "" && !request.Reasoning.HasExperimentalPersistent() {
 			request.Reasoning.Effort = effort
 		}
 		request.Model = originModel
@@ -114,8 +112,24 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 			info.UpstreamModelName = originModel
 		}
 	}
-	if info != nil && request.Reasoning != nil && request.Reasoning.Effort != "" {
-		info.ReasoningEffort = request.Reasoning.Effort
+
+	rawEffort, logEffort := dto.ResolveResponsesEffectiveReasoningEffort(&request)
+	if dto.IsOpenAIGPT6Model(request.Model) {
+		if request.Reasoning != nil {
+			if err := dto.ValidateGPT6ReasoningEffort(request.Model, request.Reasoning.Effort); err != nil {
+				return nil, err
+			}
+		}
+		if err := dto.ValidateGPT6ReasoningEffort(request.Model, rawEffort); err != nil {
+			return nil, err
+		}
+	}
+	if info != nil && logEffort != "" {
+		info.ReasoningEffort = logEffort
+	}
+
+	if isCompact {
+		return request, nil
 	}
 	// codex: store must be false
 	request.Store = json.RawMessage("false")
@@ -123,6 +137,10 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	request.MaxOutputTokens = nil
 	request.Temperature = nil
 	request.TopP = nil
+	if dto.IsOpenAIGPT6Model(request.Model) && !strings.EqualFold(rawEffort, "none") {
+		request.TopLogProbs = nil
+		request.Include = dto.StripGPT6ResponsesLogprobsInclude(request.Include)
+	}
 	return request, nil
 }
 

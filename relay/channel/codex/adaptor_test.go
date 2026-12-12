@@ -78,9 +78,10 @@ func TestConvertOpenAIResponsesRequestGPT63AndSamplingCleanup(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	temp := 0.7
 	topP := 0.9
+	topLogprobs := 2
 	maxOut := uint(2048)
 
-	t.Run("preserves persistent reasoning and strips sampling params", func(t *testing.T) {
+	t.Run("preserves persistent reasoning and strips sampling and logprobs include", func(t *testing.T) {
 		info := &relaycommon.RelayInfo{
 			RelayMode: relayconstant.RelayModeResponses,
 			ChannelMeta: &relaycommon.ChannelMeta{
@@ -94,6 +95,8 @@ func TestConvertOpenAIResponsesRequestGPT63AndSamplingCleanup(t *testing.T) {
 			MaxOutputTokens: &maxOut,
 			Temperature:     &temp,
 			TopP:            &topP,
+			TopLogProbs:     &topLogprobs,
+			Include:         []byte(`["message.output_text.logprobs","reasoning.encrypted_content"]`),
 			Reasoning: &dto.Reasoning{
 				Effort:       "disabled",
 				Summary:      "auto",
@@ -110,17 +113,19 @@ func TestConvertOpenAIResponsesRequestGPT63AndSamplingCleanup(t *testing.T) {
 		assert.Nil(t, upstream.MaxOutputTokens)
 		assert.Nil(t, upstream.Temperature)
 		assert.Nil(t, upstream.TopP)
+		assert.Nil(t, upstream.TopLogProbs)
+		assert.JSONEq(t, `["reasoning.encrypted_content"]`, string(upstream.Include))
 		require.NotNil(t, upstream.Reasoning)
 		assert.Equal(t, "disabled", upstream.Reasoning.Effort)
-		assert.Equal(t, "disabled", info.ReasoningEffort)
+		assert.Equal(t, "persistent", info.ReasoningEffort)
 		assert.JSONEq(t, `{"persistent":{"deadline":"24h"}}`, string(upstream.Reasoning.Experimental))
 		assert.JSONEq(t, `[{"type":"clock"}]`, string(upstream.Tools))
 		assert.JSONEq(t, `false`, string(upstream.Store))
 	})
 
-	t.Run("parses gpt-6.3 max suffix without breaking gpt-5.1-codex-max", func(t *testing.T) {
+	t.Run("compact strips reasoning suffix before early return and preserves compact fields", func(t *testing.T) {
 		info := &relaycommon.RelayInfo{
-			RelayMode: relayconstant.RelayModeResponses,
+			RelayMode: relayconstant.RelayModeResponsesCompact,
 			ChannelMeta: &relaycommon.ChannelMeta{
 				UpstreamModelName: "gpt-6.3-astra-max",
 				ChannelSetting:    dto.ChannelSettings{},
@@ -128,7 +133,9 @@ func TestConvertOpenAIResponsesRequestGPT63AndSamplingCleanup(t *testing.T) {
 		}
 		converted, err := (&Adaptor{}).ConvertOpenAIResponsesRequest(c, info, dto.OpenAIResponsesRequest{
 			Model: "gpt-6.3-astra-max",
-			Input: []byte(`"hi"`),
+			Input: []byte(`[{"role":"user","content":"hi"}]`),
+			Tools: []byte(`[{"type":"function","name":"shell"}]`),
+			Text:  []byte(`{"format":{"type":"text"}}`),
 		})
 		require.NoError(t, err)
 		upstream := converted.(dto.OpenAIResponsesRequest)
@@ -137,6 +144,31 @@ func TestConvertOpenAIResponsesRequestGPT63AndSamplingCleanup(t *testing.T) {
 		require.NotNil(t, upstream.Reasoning)
 		assert.Equal(t, "max", upstream.Reasoning.Effort)
 		assert.Equal(t, "max", info.ReasoningEffort)
+		assert.Empty(t, upstream.Store, "compact should not force store=false")
+		assert.JSONEq(t, `[{"type":"function","name":"shell"}]`, string(upstream.Tools))
+		assert.JSONEq(t, `{"format":{"type":"text"}}`, string(upstream.Text))
+	})
+
+	t.Run("parses gpt-6.3 max suffix without overwriting explicit disabled or breaking gpt-5.1-codex-max", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeResponses,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				UpstreamModelName: "gpt-6.3-astra-max",
+				ChannelSetting:    dto.ChannelSettings{},
+			},
+		}
+		converted, err := (&Adaptor{}).ConvertOpenAIResponsesRequest(c, info, dto.OpenAIResponsesRequest{
+			Model:     "gpt-6.3-astra-max",
+			Input:     []byte(`"hi"`),
+			Reasoning: &dto.Reasoning{Effort: "disabled"},
+		})
+		require.NoError(t, err)
+		upstream := converted.(dto.OpenAIResponsesRequest)
+		assert.Equal(t, "gpt-6.3-astra", upstream.Model)
+		assert.Equal(t, "gpt-6.3-astra", info.UpstreamModelName)
+		require.NotNil(t, upstream.Reasoning)
+		assert.Equal(t, "disabled", upstream.Reasoning.Effort)
+		assert.Equal(t, "persistent", info.ReasoningEffort)
 
 		codexMaxInfo := &relaycommon.RelayInfo{
 			RelayMode: relayconstant.RelayModeResponses,

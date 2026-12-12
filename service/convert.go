@@ -63,6 +63,13 @@ func ClaudeToOpenAIRequest(claudeRequest dto.ClaudeRequest, info *relaycommon.Re
 			!strings.HasSuffix(openAIRequest.Model, thinkingSuffix) {
 			openAIRequest.Model = openAIRequest.Model + thinkingSuffix
 		}
+		// Explicit thinking disable takes precedence over output_config.effort.
+		// Map Anthropic disabled thinking to "none" (not Codex persistent "disabled").
+		if claudeRequest.Thinking != nil && strings.EqualFold(strings.TrimSpace(claudeRequest.Thinking.Type), "disabled") {
+			openAIRequest.ReasoningEffort = "none"
+		} else if effort := strings.TrimSpace(claudeRequest.GetEfforts()); effort != "" {
+			openAIRequest.ReasoningEffort = effort
+		}
 	}
 
 	// Convert stop sequences

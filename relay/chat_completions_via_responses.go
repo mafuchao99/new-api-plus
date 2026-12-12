@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -17,6 +18,38 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+func shouldRouteChatToResponses(info *relaycommon.RelayInfo, hasTools bool, effectiveEffort string) (bool, *types.NewAPIError) {
+	if info == nil {
+		return false, nil
+	}
+	if service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) ||
+		(info.UpstreamModelName != "" && info.UpstreamModelName != info.OriginModelName &&
+			service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.UpstreamModelName)) {
+		return true, nil
+	}
+	if !hasTools || !dto.RequiresResponsesForToolCalls(info.UpstreamModelName, effectiveEffort) {
+		return false, nil
+	}
+	switch info.ChannelType {
+	case constant.ChannelTypeOpenAI, constant.ChannelTypeAzure, constant.ChannelTypeCodex:
+		return true, nil
+	case constant.ChannelTypeOpenRouter:
+		// OpenRouter translates tool calls on its own Chat Completions endpoint.
+		return false, nil
+	default:
+		baseModel := dto.CanonicalGPT6Model(info.UpstreamModelName)
+		if baseModel == "" {
+			baseModel = info.UpstreamModelName
+		}
+		return false, types.NewErrorWithStatusCode(
+			fmt.Errorf("%s requires the Responses API for tool calls, which channel type %s does not support", baseModel, constant.GetChannelTypeName(info.ChannelType)),
+			types.ErrorCodeInvalidRequest,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+}
 
 func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest) {
 	if info == nil || request == nil {
