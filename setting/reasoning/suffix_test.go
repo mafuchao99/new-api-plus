@@ -1,0 +1,73 @@
+package reasoning
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestParseOpenAIReasoningEffortFromModelSuffix(t *testing.T) {
+	tests := []struct {
+		name       string
+		model      string
+		wantEffort string
+		wantBase   string
+	}{
+		{
+			name:       "gpt-6.3 max suffix",
+			model:      "gpt-6.3-astra-max",
+			wantEffort: "max",
+			wantBase:   "gpt-6.3-astra",
+		},
+		{
+			name:       "gpt-6.3 date snapshot max suffix",
+			model:      "gpt-6.3-astra-2026-12-11-max",
+			wantEffort: "max",
+			wantBase:   "gpt-6.3-astra-2026-12-11",
+		},
+		{
+			name:       "gpt-6.2 xhigh suffix",
+			model:      "gpt-6.2-sol-xhigh",
+			wantEffort: "xhigh",
+			wantBase:   "gpt-6.2-sol",
+		},
+		{
+			name:       "gpt-5.6 max suffix",
+			model:      "gpt-5.6-sol-max",
+			wantEffort: "max",
+			wantBase:   "gpt-5.6-sol",
+		},
+		{
+			name:       "preserve gpt-5.1-codex-max model id",
+			model:      "gpt-5.1-codex-max",
+			wantEffort: "",
+			wantBase:   "gpt-5.1-codex-max",
+		},
+		{
+			name:       "parse effort suffix on gpt-5.1-codex-max",
+			model:      "gpt-5.1-codex-max-high",
+			wantEffort: "high",
+			wantBase:   "gpt-5.1-codex-max",
+		},
+		{
+			name:       "preserve non-gpt max model id",
+			model:      "qwen-max",
+			wantEffort: "",
+			wantBase:   "qwen-max",
+		},
+		{
+			name:       "preserve compact suffix",
+			model:      "gpt-6.3-astra-compact",
+			wantEffort: "",
+			wantBase:   "gpt-6.3-astra-compact",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotEffort, gotBase := ParseOpenAIReasoningEffortFromModelSuffix(tc.model)
+			assert.Equal(t, tc.wantEffort, gotEffort)
+			assert.Equal(t, tc.wantBase, gotBase)
+		})
+	}
+}

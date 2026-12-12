@@ -72,3 +72,86 @@ func TestGetRequestURLUsesCodexRouteForResponsesModes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "https://chatgpt.com/backend-api/codex/responses/compact", url)
 }
+
+func TestConvertOpenAIResponsesRequestGPT63AndSamplingCleanup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	temp := 0.7
+	topP := 0.9
+	maxOut := uint(2048)
+
+	t.Run("preserves persistent reasoning and strips sampling params", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeResponses,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelSetting: dto.ChannelSettings{},
+			},
+		}
+		request := dto.OpenAIResponsesRequest{
+			Model:           "gpt-6.3-astra",
+			Input:           []byte(`[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]`),
+			Tools:           []byte(`[{"type":"clock"}]`),
+			MaxOutputTokens: &maxOut,
+			Temperature:     &temp,
+			TopP:            &topP,
+			Reasoning: &dto.Reasoning{
+				Effort:       "disabled",
+				Summary:      "auto",
+				Experimental: []byte(`{"persistent":{"deadline":"24h"}}`),
+			},
+		}
+
+		converted, err := (&Adaptor{}).ConvertOpenAIResponsesRequest(c, info, request)
+		require.NoError(t, err)
+		upstream, ok := converted.(dto.OpenAIResponsesRequest)
+		require.True(t, ok)
+
+		assert.Equal(t, "gpt-6.3-astra", upstream.Model)
+		assert.Nil(t, upstream.MaxOutputTokens)
+		assert.Nil(t, upstream.Temperature)
+		assert.Nil(t, upstream.TopP)
+		require.NotNil(t, upstream.Reasoning)
+		assert.Equal(t, "disabled", upstream.Reasoning.Effort)
+		assert.Equal(t, "disabled", info.ReasoningEffort)
+		assert.JSONEq(t, `{"persistent":{"deadline":"24h"}}`, string(upstream.Reasoning.Experimental))
+		assert.JSONEq(t, `[{"type":"clock"}]`, string(upstream.Tools))
+		assert.JSONEq(t, `false`, string(upstream.Store))
+	})
+
+	t.Run("parses gpt-6.3 max suffix without breaking gpt-5.1-codex-max", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeResponses,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				UpstreamModelName: "gpt-6.3-astra-max",
+				ChannelSetting:    dto.ChannelSettings{},
+			},
+		}
+		converted, err := (&Adaptor{}).ConvertOpenAIResponsesRequest(c, info, dto.OpenAIResponsesRequest{
+			Model: "gpt-6.3-astra-max",
+			Input: []byte(`"hi"`),
+		})
+		require.NoError(t, err)
+		upstream := converted.(dto.OpenAIResponsesRequest)
+		assert.Equal(t, "gpt-6.3-astra", upstream.Model)
+		assert.Equal(t, "gpt-6.3-astra", info.UpstreamModelName)
+		require.NotNil(t, upstream.Reasoning)
+		assert.Equal(t, "max", upstream.Reasoning.Effort)
+		assert.Equal(t, "max", info.ReasoningEffort)
+
+		codexMaxInfo := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeResponses,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				UpstreamModelName: "gpt-5.1-codex-max",
+				ChannelSetting:    dto.ChannelSettings{},
+			},
+		}
+		convertedMax, err := (&Adaptor{}).ConvertOpenAIResponsesRequest(c, codexMaxInfo, dto.OpenAIResponsesRequest{
+			Model: "gpt-5.1-codex-max",
+			Input: []byte(`"hi"`),
+		})
+		require.NoError(t, err)
+		upstreamMax := convertedMax.(dto.OpenAIResponsesRequest)
+		assert.Equal(t, "gpt-5.1-codex-max", upstreamMax.Model)
+		assert.Nil(t, upstreamMax.Reasoning)
+	})
+}

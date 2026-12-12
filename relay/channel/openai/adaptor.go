@@ -313,21 +313,11 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	}
 	isOModel := dto.IsOpenAIReasoningOModel(info.UpstreamModelName)
 	isGPT5Model := dto.IsOpenAIGPT5Model(info.UpstreamModelName)
-	if isOModel || isGPT5Model {
+	isGPT6Model := dto.IsOpenAIGPT6Model(info.UpstreamModelName)
+	if isOModel || isGPT5Model || isGPT6Model {
 		if lo.FromPtrOr(request.MaxCompletionTokens, uint(0)) == 0 && lo.FromPtrOr(request.MaxTokens, uint(0)) != 0 {
 			request.MaxCompletionTokens = request.MaxTokens
 			request.MaxTokens = nil
-		}
-
-		if isOModel {
-			request.Temperature = nil
-		}
-
-		// gpt-5系列模型适配 归零不再支持的参数
-		if isGPT5Model {
-			request.Temperature = nil
-			request.TopP = nil
-			request.LogProbs = nil
 		}
 
 		// 转换模型推理力度后缀
@@ -336,6 +326,18 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 			request.ReasoningEffort = effort
 			info.UpstreamModelName = originModel
 			request.Model = originModel
+		}
+
+		if isOModel {
+			request.Temperature = nil
+		}
+
+		// gpt-5/gpt-6系列模型适配 归零不再支持的参数
+		// gpt-6 在显式 reasoning_effort="none"（如 6.0 Sol/Luna、6.1 Terra）时保留采样参数
+		if isGPT5Model || (isGPT6Model && !strings.EqualFold(strings.TrimSpace(request.ReasoningEffort), "none")) {
+			request.Temperature = nil
+			request.TopP = nil
+			request.LogProbs = nil
 		}
 
 		info.ReasoningEffort = request.ReasoningEffort
@@ -599,6 +601,19 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 			request.Reasoning.Effort = effort
 		}
 		request.Model = originModel
+		if info != nil && info.ChannelMeta != nil {
+			info.UpstreamModelName = originModel
+		}
+	}
+	if dto.IsOpenAIGPT6Model(request.Model) {
+		reasoningEffort := ""
+		if request.Reasoning != nil {
+			reasoningEffort = strings.TrimSpace(request.Reasoning.Effort)
+		}
+		if !strings.EqualFold(reasoningEffort, "none") {
+			request.Temperature = nil
+			request.TopP = nil
+		}
 	}
 	if info != nil && request.Reasoning != nil && request.Reasoning.Effort != "" {
 		info.ReasoningEffort = request.Reasoning.Effort

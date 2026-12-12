@@ -223,12 +223,16 @@ func IsOpenAIGPT5Model(modelName string) bool {
 	return strings.HasPrefix(modelName, "gpt-5")
 }
 
+func IsOpenAIGPT6Model(modelName string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(modelName)), "gpt-6")
+}
+
 func (r *GeneralOpenAIRequest) GetSystemRoleName() string {
 	if IsOpenAIReasoningOModel(r.Model) {
 		if !strings.HasPrefix(r.Model, "o1-mini") && !strings.HasPrefix(r.Model, "o1-preview") {
 			return "developer"
 		}
-	} else if IsOpenAIGPT5Model(r.Model) {
+	} else if IsOpenAIGPT5Model(r.Model) || IsOpenAIGPT6Model(r.Model) {
 		return "developer"
 	}
 	return "system"
@@ -1033,10 +1037,11 @@ func RemoveImageGenerationToolFromResponsesTools(tools json.RawMessage) (json.Ra
 }
 
 type Reasoning struct {
-	Effort  string          `json:"effort,omitempty"`
-	Summary string          `json:"summary,omitempty"`
-	Mode    json.RawMessage `json:"mode,omitempty"`
-	Context json.RawMessage `json:"context,omitempty"`
+	Effort       string          `json:"effort,omitempty"`
+	Summary      string          `json:"summary,omitempty"`
+	Mode         json.RawMessage `json:"mode,omitempty"`
+	Context      json.RawMessage `json:"context,omitempty"`
+	Experimental json.RawMessage `json:"experimental,omitempty"`
 }
 
 type Input struct {

@@ -59,3 +59,27 @@ func TestOpenAIResponsesCompactionRequestParsesCodexParityFields(t *testing.T) {
 	assert.JSONEq(t, `"24h"`, string(request.PromptCacheRetention))
 	assert.JSONEq(t, `{"format":{"type":"text"}}`, string(request.Text))
 }
+
+func TestOpenAIResponsesRequestPreservesGPT63PersistentFields(t *testing.T) {
+	requestJSON := `{
+		"model":"gpt-6.3-astra",
+		"input":[
+			{"role":"user","content":"continue"},
+			{"type":"configuration_update","reasoning":{"effort":"disabled"}}
+		],
+		"tools":[{"type":"clock"}],
+		"reasoning":{"summary":"auto","experimental":{"persistent":{"deadline":"24h"}}}
+	}`
+
+	var request OpenAIResponsesRequest
+	require.NoError(t, common.UnmarshalJsonStr(requestJSON, &request))
+	require.NotNil(t, request.Reasoning)
+	assert.Equal(t, "auto", request.Reasoning.Summary)
+	assert.JSONEq(t, `{"persistent":{"deadline":"24h"}}`, string(request.Reasoning.Experimental))
+
+	copied, err := common.DeepCopy(&request)
+	require.NoError(t, err)
+	encoded, err := common.Marshal(copied)
+	require.NoError(t, err)
+	assert.JSONEq(t, requestJSON, string(encoded))
+}

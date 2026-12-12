@@ -29,10 +29,19 @@ func TrimEffortSuffixWithSuffixes(modelName string, suffixes []string) (string, 
 
 func ParseOpenAIReasoningEffortFromModelSuffix(modelName string) (string, string) {
 	baseModel, effort, ok := TrimEffortSuffixWithSuffixes(modelName, OpenAIEffortSuffixes)
-	if !ok {
-		return "", modelName
+	if ok {
+		return effort, baseModel
 	}
-	return effort, baseModel
+	// GPT-5.6 and GPT-6.x support -max as a reasoning effort suffix.
+	// Guard by model family so real model IDs ending with -max (e.g. gpt-5.1-codex-max, qwen-max) are preserved.
+	if strings.HasSuffix(modelName, "-max") {
+		candidate := strings.TrimSuffix(modelName, "-max")
+		lower := strings.ToLower(strings.TrimSpace(candidate))
+		if strings.HasPrefix(lower, "gpt-5.6") || strings.HasPrefix(lower, "gpt-6") {
+			return "max", candidate
+		}
+	}
+	return "", modelName
 }
 
 func ParseDeepSeekV4ThinkingSuffix(modelName string) (baseModel string, thinkingType string, effort string, ok bool) {
