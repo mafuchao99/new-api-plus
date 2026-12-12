@@ -107,7 +107,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		info.UpstreamModelName = request.Model
 	}
 
-	if info.ChannelSetting.SystemPrompt != "" {
+	// Codex adaptor injects ChannelSetting.SystemPrompt directly into `instructions`;
+	// avoid duplicating it when Messages routes to Codex Responses.
+	if info.ChannelSetting.SystemPrompt != "" && info.ChannelType != constant.ChannelTypeCodex {
 		if request.System == nil {
 			request.SetStringSystem(info.ChannelSetting.SystemPrompt)
 		} else if info.ChannelSetting.SystemPromptOverride {
@@ -142,7 +144,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		} else {
 			effectiveEffort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName)
 		}
-		useResponses, routeErr := shouldRouteChatToResponses(info, dto.HasClaudeToolDefinitions(request), effectiveEffort)
+		useResponses, routeErr := shouldRouteChatToResponses(c, info, dto.HasClaudeToolDefinitions(request), effectiveEffort)
 		if routeErr != nil {
 			return routeErr
 		}

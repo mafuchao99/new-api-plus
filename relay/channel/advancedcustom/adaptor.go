@@ -59,7 +59,11 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		if request == nil {
 			return nil, errors.New("request is nil")
 		}
-		return service.ChatCompletionsRequestToResponsesRequest(request)
+		responsesReq, err := service.ChatCompletionsRequestToResponsesRequest(request)
+		if err != nil {
+			return nil, err
+		}
+		return a.openaiAdaptor.ConvertOpenAIResponsesRequest(c, info, *responsesReq)
 	case dto.AdvancedCustomConverterOpenAIChatCompletionsToGeminiGenerateContent:
 		return a.geminiAdaptor.ConvertOpenAIRequest(c, info, request)
 	default:

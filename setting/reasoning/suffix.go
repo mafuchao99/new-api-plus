@@ -34,18 +34,30 @@ func ParseOpenAIReasoningEffortFromModelSuffix(modelName string) (string, string
 			return strings.TrimPrefix(suffix, "-"), modelName[:len(modelName)-len(suffix)]
 		}
 	}
-	// GPT-5.6 and GPT-6.x support -max as a reasoning effort suffix.
-	// Guard by normalized model family so real model IDs ending with -max
-	// (e.g. gpt-5.1-codex-max, qwen-max, gpt-60-custom-max) are preserved.
-	if strings.HasSuffix(lowerModel, "-max") {
-		candidate := modelName[:len(modelName)-len("-max")]
-		normalized := strings.TrimSpace(strings.ToLower(candidate))
-		if idx := strings.LastIndexByte(normalized, '/'); idx >= 0 {
-			normalized = normalized[idx+1:]
-		}
-		normalized = strings.ReplaceAll(normalized, "_", "-")
-		if hasModelFamilyPrefix(normalized, "gpt-5.6") || hasModelFamilyPrefix(normalized, "gpt-6") {
-			return "max", candidate
+	// GPT-5.6 and GPT-6.x support -max as a reasoning effort suffix, and GPT-6
+	// underscore aliases (e.g. GPT_6.3_ASTRA_MAX, GPT_6.3_ASTRA_NONE) may use '_'
+	// as the effort separator. Guard by normalized model family so real model IDs
+	// ending with -max or underscores (e.g. gpt-5.1-codex-max, qwen-max,
+	// gpt-60-custom-max) are preserved.
+	allOpenAIEfforts := []string{"high", "minimal", "low", "medium", "none", "xhigh", "max"}
+	for _, effort := range allOpenAIEfforts {
+		for _, sep := range []string{"-", "_"} {
+			if sep == "-" && effort != "max" {
+				continue
+			}
+			token := sep + effort
+			if !strings.HasSuffix(lowerModel, token) {
+				continue
+			}
+			candidate := modelName[:len(modelName)-len(token)]
+			normalized := strings.TrimSpace(strings.ToLower(candidate))
+			if idx := strings.LastIndexByte(normalized, '/'); idx >= 0 {
+				normalized = normalized[idx+1:]
+			}
+			normalized = strings.ReplaceAll(normalized, "_", "-")
+			if hasModelFamilyPrefix(normalized, "gpt-5.6") || hasModelFamilyPrefix(normalized, "gpt-6") {
+				return effort, candidate
+			}
 		}
 	}
 	return "", modelName

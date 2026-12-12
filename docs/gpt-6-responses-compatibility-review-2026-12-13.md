@@ -1,50 +1,71 @@
 # GPT-6.x 与 GPT-6.3 Astra 协议兼容性审查
 
 - 审查日期为 2026-12-13（Asia/Shanghai）。
-- new-api 基线为 `666e631718894e2e9c79c9ce41605d1531c75956`，审查范围包括该提交及其上下游调用链。
+- new-api 首次审查基线为 `666e631718894e2e9c79c9ce41605d1531c75956`，审查范围包括该提交及其上下游调用链。
+- 复审基线为 `44ce165cbbfb6eedfb98bf9b028d22e7413a107e`，重点核对自动路由后的出站请求、客户端响应、用量与日志。
 - 对照版本为 [sub2api v0.2.29](https://github.com/Wei-Shaw/sub2api/tree/v0.2.29)，提交为 `b0d97176144fddc6e860a011bb43e10397650165`。
-- 本文记录审查结果与处理结论。第 01–08 项已完成修复并通过本地回归测试，第 09、10 项经评估后决定保持现状（见文末「修复记录与决策说明」）。
 
-## 结论与处理顺序
+## 复审结论
 
-普通 Responses 请求已经能保留 GPT-6.3 的持久推理字段。最需要先处理的是 **工具调用选错接口、采样字段清理不完整、推理档位校验缺失**。还有两类问题可能在请求成功时被忽略，即推理偏好在转换中丢失，以及日志未反映会话中途切换的模式。
+**优先修复混合输出丢失工具调用和缓存写入用量丢失。** 本地测试中，文本先于工具调用出现时，客户端只收到文本和结束信号。另一组测试中，缓存写入量在转换时归零，导致示例少扣 10 个额度单位。部分缺陷原先就存在于 Chat 与 Responses 的转换过程中。自动路由使更多 Chat 和 Messages 请求经过这些代码。
+
+| 编号 | 优先级 | 复审发现 | 原观察结果 | 状态 |
+| --- | --- | --- | --- | --- |
+| 11 | P0 | [混合输出丢失工具调用](#11-混合输出丢失工具调用) | 先输出文本再调用工具，流式和非流式均返回 `stop` | 已修复 |
+| 12 | P0 | [缓存写入用量丢失](#12-缓存写入用量丢失) | 写入量从 40 变为 0，示例结算从 116 降至 106 | 已修复 |
+| 13 | P1 | [高级自定义渠道被提前拒绝](#13-高级自定义渠道被提前拒绝) | 已配置 Chat 转 Responses 仍收到 400 | 已修复 |
+| 14 | P1 | [参数覆盖后校验和日志失效](#14-参数覆盖后校验和日志失效) | 本地最终请求为 `none`，日志仍为 `high` | 已修复 |
+| 15 | P1 | [转换丢失请求字段](#15-转换丢失请求字段) | 工具严格模式、缓存设置及渠道已允许的字段丢失 | 已修复 |
+| 16 | P1 | [Messages 强制工具选择丢失](#16-messages-强制工具选择丢失) | 保留了工具定义，未传递指定调用的工具 | 已修复 |
+| 17 | P2 | [Codex 重复注入系统提示词](#17-codex-重复注入系统提示词) | 开启渠道提示词覆盖时，同一段文字出现两次 | 已修复 |
+| 18 | P2 | [下划线推理后缀未解析](#18-下划线推理后缀未解析) | 能识别 Astra，但 `_MAX` 和 `_NONE` 仍留在模型名里 | 已修复 |
+
+> 以上第 11–18 项均已在本轮修复并通过全量回归验证，详见文末「[第二轮问题修复记录（11–18）](#第二轮问题修复记录1118)」。
+
+复审时，仓库内九个相关包的测试、相关包的 `go vet` 与 `go build ./...` 均通过。上表来自额外的本地临时用例，详见[复审验证范围](#复审验证范围)。未请求真实上游，也未读取生产配置或实际账单。
+
+## 首次审查问题的复核状态
+
+第 01–08 项在 `44ce165cb` 中完成基础修复，其复审补漏（第 11–18 项）也已全部修复。第 09、10 项维持原决定，保留请求体透传语义、手动定价与权限边界。
 
 | 编号 | 优先级 | 触发条件 | 原影响 | 状态 |
 | --- | --- | --- | --- | --- |
-| 01 | P0 | Chat 携带工具，未命中转 Responses 策略 | 工具请求仍发往 Chat | 已修复 |
-| 02 | P0 | 请求包含 `top_logprobs` 或日志概率相关的 `include` 项 | 部分不兼容字段仍发往上游 | 已修复 |
-| 03 | P0 | Astra 使用 `none` 或 `minimal` | 未提前拒绝，`none` 还会保留部分采样参数 | 已修复 |
+| 01 | P0 | Chat 携带工具，未命中转 Responses 策略 | 工具请求仍发往 Chat | 已修复（含 11–13、15–17 补齐） |
+| 02 | P0 | 请求包含 `top_logprobs` 或日志概率相关的 `include` 项 | 部分不兼容字段仍发往上游 | 已修复（含 14 参数覆盖后清理） |
+| 03 | P0 | Astra 使用 `none` 或 `minimal` | 未提前拒绝，`none` 还会保留部分采样参数 | 已修复（含 14、18） |
 | 04 | P1 | 模型后缀与请求体显式档位冲突 | 持久推理可能被改成固定档位 | 已修复 |
-| 05 | P1 | 会话使用 `configuration_update` | 日志仍记录顶层档位 | 已修复 |
+| 05 | P1 | 会话使用 `configuration_update` | 日志仍记录顶层档位 | 已修复（含 14 参数覆盖后日志同步） |
 | 06 | P1 | Codex Compact 使用推理后缀 | 发往上游的模型名仍带后缀 | 已修复 |
-| 07 | P1 | Messages 指定 `output_config.effort` | 经 OpenAI 兼容路径转换后丢失 | 已修复 |
-| 08 | P2 | 带供应商前缀、非标准拼写或相似模型名 | 兼容规则漏用或误用 | 已修复 |
+| 07 | P1 | Messages 指定 `output_config.effort` | 经 OpenAI 兼容路径转换后丢失 | 已修复（含 16 `tool_choice` 补齐） |
+| 08 | P2 | 带供应商前缀、非标准拼写或相似模型名 | 兼容规则漏用或误用 | 已修复（含 18 下划线后缀） |
 | 09 | P2 | 开启全局或渠道请求体透传 | 适配器中的规则不执行 | 不修复（保持透传语义） |
 | 10 | 部署前核对 | 只配置基础模型，客户端使用后缀名 | 可能在选渠或价格检查时失败 | 不修复（维持手动定价与权限边界） |
 
-P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，若实际使用 Codex 持久推理、Compact 或 Claude Code，应一并验证。P2 涉及旧配置的兼容性，建议单独评估。
+下文第 01–10 项保留首次审查时的现象和验收建议。文内本地源码链接指向复审版本的对应位置。复查现有行为时以此表及第 11–18 项为准。
 
-**验证边界**：本次运行了本地 Go 测试，另用临时 Go 程序调用转换器、序列化结果并检查默认配置。未向真实 OpenAI 或 Codex 上游发请求，也未读取生产环境渠道、价格或用户配置。模型能力以参考版本的代码和测试为依据，文中可能出现的上游错误属于风险判断。部分问题来自既有转换链路，不能全部归因于本次提交。
+**首次审查范围**：运行了本地 Go 测试，另用临时 Go 程序调用转换器、序列化结果并检查默认配置。未向真实 OpenAI 或 Codex 上游发请求，也未读取生产环境渠道、价格或用户配置。模型能力以参考版本的代码和测试为依据，文中可能出现的上游错误属于风险判断。部分问题来自既有转换链路，不能全部归因于本次提交。
 
 ## 已覆盖的行为
 
-- [请求 DTO](../dto/openai_request.go#L844) 使用原始 JSON 保留 `input`、`tools`，新增的 [Reasoning.Experimental](../dto/openai_request.go#L1039) 能保留 `reasoning.experimental.persistent.deadline`。已有 [DTO 回归测试](../dto/openai_codex_request_test.go#L63) 覆盖 `clock`、`configuration_update` 和深拷贝后的序列化。
+- [请求 DTO](../dto/openai_request.go#L840) 使用原始 JSON 保留 `input`、`tools`，新增的 [Reasoning.Experimental](../dto/openai_request.go#L1035) 能保留 `reasoning.experimental.persistent.deadline`。已有 [DTO 回归测试](../dto/openai_codex_request_test.go#L63) 覆盖 `clock`、`configuration_update` 和深拷贝后的序列化。
 - [OpenAI Chat 转换](../relay/channel/openai/adaptor.go#L314) 已处理常规 GPT-6 请求的 `max_tokens` 到 `max_completion_tokens` 转换，以及首条 `system` 消息到 `developer` 的转换。
 - [推理后缀解析](../setting/reasoning/suffix.go#L30) 支持标准的 `gpt-6.3-astra-2026-12-11-max`，去掉 `-max` 后保留日期。已有的[后缀测试](../setting/reasoning/suffix_test.go#L9)覆盖了 `gpt-5.1-codex-max` 和 `qwen-max` 等真实模型名。
 - [Codex 普通 Responses 转换](../relay/channel/codex/adaptor.go#L94) 补齐 `instructions`，设置 `store=false`，清除 `max_output_tokens`、`temperature` 和 `top_p`。Compact 有独立的字段约定。
 
 ## 复现环境
 
-下文示例均为 POST 请求体。建议将测试渠道指向可记录请求的本地模拟上游，使用测试凭据，检查最终请求路径、JSON、调用次数和消费日志。对比转换结果时先关闭全局与渠道透传，清空参数覆盖，并为测试使用的完整模型名配置渠道和价格。第 09、10 项分别改变这些前提。
+第 01–10 项中的请求示例使用 POST。建议将测试渠道指向可记录请求的本地模拟上游，使用测试凭据，检查最终请求路径、JSON、调用次数和消费日志。对比转换结果时先关闭全局与渠道透传，清空参数覆盖，并为测试使用的完整模型名配置渠道和价格。第 09、10 项分别改变这些前提。
 
 排查时可以按请求经过的顺序定位。
 
 1. [分发中间件](../middleware/distributor.go#L106)与[线路筛选](../service/route_line_select.go#L278)处理模型权限和选渠。Compact 入口还会为内部模型名添加 [`-openai-compact`](../middleware/distributor.go#L474)。
 2. [控制器](../controller/relay.go#L154)在转发前检查价格并计算预扣。若请求在这里失败，适配器没有机会拆分推理后缀。
 3. [模型映射](../relay/helper/model_mapped.go#L16)解析渠道重定向。模型能力应以本次尝试实际使用的上游模型为准，用户提交的公开模型名仍用于追踪原始请求。
-4. [Chat](../relay/compatible_handler.go#L73)、[Messages](../relay/claude_handler.go#L135) 和 [Responses](../relay/responses_handler.go#L58) 各自选择转换或透传路径。原生 Responses 在适配后应用参数覆盖，[Chat 转 Responses](../relay/chat_completions_via_responses.go#L72) 在协议转换前应用覆盖。只测试适配器无法证明最终出站请求正确。
+4. [Chat](../relay/compatible_handler.go#L74)、[Messages](../relay/claude_handler.go#L135) 和 [Responses](../relay/responses_handler.go#L58) 各自选择转换或透传路径。原生 Responses 在适配后应用参数覆盖，[Chat 转 Responses](../relay/chat_completions_via_responses.go#L116) 在协议转换前应用覆盖。只测试适配器无法证明最终出站请求正确。
 
-## 01 · 携带工具的 Chat 请求仍可能走 Chat
+## 首次审查记录（666e63171）
+
+### 01 · 携带工具的 Chat 请求仍可能走 Chat
 
 **复现**：向 `/v1/chat/completions` 提交以下请求，保持默认的 Chat 转 Responses 策略。
 
@@ -59,7 +80,7 @@ P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，�
 }
 ```
 
-[默认配置](../setting/model_setting/global.go#L48)关闭协议转换。[策略判断](../service/openaicompat/policy.go#L5)还要求渠道和模型正则均匹配，[调用方](../relay/compatible_handler.go#L77)传入的是原始模型名。即使管理员配置了匹配 GPT-6.3 的正则，`public` 映射到 `gpt-6.3-astra` 时仍可能漏掉。临时验证中默认策略返回 `false`，Chat 转换结果保留了工具定义。
+[默认配置](../setting/model_setting/global.go#L48)关闭协议转换。[策略判断](../service/openaicompat/policy.go#L5)还要求渠道和模型正则均匹配。首次审查时，调用方只传入原始模型名。即使管理员配置了匹配 GPT-6.3 的正则，`public` 映射到 `gpt-6.3-astra` 时仍可能漏掉。临时验证中默认策略返回 `false`，Chat 转换结果保留了工具定义。[复审版本](../relay/chat_completions_via_responses.go#L26)已同时检查原始名与映射名。
 
 参考版本的[模型能力判断](https://github.com/Wei-Shaw/sub2api/blob/v0.2.29/backend/internal/pkg/openai/constants.go#L359)与[原生 Chat 限制](https://github.com/Wei-Shaw/sub2api/blob/v0.2.29/backend/internal/service/openai_gateway_chat_completions_raw.go#L98)区分以下情况。
 
@@ -70,9 +91,9 @@ P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，�
 
 **建议与验收**：在非透传模式下，根据映射后的模型和渠道能力选择接口。支持 Responses 时复用现有转换链，并把结果转换回客户端请求的格式。仅支持 Chat 时返回可读的 400，不发送已知不兼容的请求。普通无工具请求继续遵循原策略。
 
-单独测试旧式 `functions` 和 `function_call`。[当前转换器](../service/openaicompat/chat_to_responses.go#L288)主要读取 `req.Tools`。若尚未支持旧式字段的等价转换，应明确拒绝，避免转换后静默丢失函数定义。流式和非流式都需检查工具名称、参数、调用 ID 和工具结果的对应关系。
+单独测试旧式 `functions` 和 `function_call`。[当前转换器](../service/openaicompat/chat_to_responses.go#L291)主要读取 `req.Tools`。若尚未支持旧式字段的等价转换，应明确拒绝，避免转换后静默丢失函数定义。流式和非流式都需检查工具名称、参数、调用 ID 和工具结果的对应关系。
 
-## 02 · 采样字段只清理了一部分
+### 02 · 采样字段只清理了一部分
 
 **复现**：分别通过 OpenAI 和 Codex 渠道向 `/v1/responses` 发送以下请求。
 
@@ -101,9 +122,9 @@ P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，�
 }
 ```
 
-**建议与验收**：统一检查 [Chat](../relay/channel/openai/adaptor.go#L337)、[OpenAI Responses](../relay/channel/openai/adaptor.go#L608) 与 [Codex Responses](../relay/channel/codex/adaptor.go#L120)。在模型不接受采样参数时移除相关字段及所有重复的 `message.output_text.logprobs`，保留其他 `include` 项及其顺序。Codex 继续遵守自己的字段约定。增加反例，确认允许采样的模型仍能保留显式的 `temperature: 0`、`top_p: 0` 等值。
+**建议与验收**：统一检查 [Chat](../relay/channel/openai/adaptor.go#L345)、[OpenAI Responses](../relay/channel/openai/adaptor.go#L628) 与 [Codex Responses](../relay/channel/codex/adaptor.go#L137)。在模型不接受采样参数时移除相关字段及所有重复的 `message.output_text.logprobs`，保留其他 `include` 项及其顺序。Codex 继续遵守自己的字段约定。增加反例，确认允许采样的模型仍能保留显式的 `temperature: 0`、`top_p: 0` 等值。
 
-## 03 · 推理档位需要按具体模型校验
+### 03 · 推理档位需要按具体模型校验
 
 **复现**：以下两个 `/v1/responses` 请求均能通过本地适配器。
 
@@ -115,7 +136,7 @@ P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，�
 {"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"minimal"}}
 ```
 
-第一例在 OpenAI 路径被改成 `reasoning.effort="none"`，采样参数也被保留。第二例仍带 `minimal`。当前 [GPT-6 判断](../dto/openai_request.go#L226)只能识别家族，无法表达各型号之间的差异。
+第一例在 OpenAI 路径被改成 `reasoning.effort="none"`，采样参数也被保留。第二例仍带 `minimal`。首次审查时仅判断 GPT-6 家族。复审版本已加入[按型号校验](../dto/gpt6.go#L107)。
 
 | 具体模型 | `none` | `minimal` | 参考实现接受的常规推理档位 |
 | --- | --- | --- | --- |
@@ -127,7 +148,7 @@ P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，�
 
 **建议与验收**：覆盖 Chat 的 `reasoning_effort`、Responses 的 `reasoning.effort`、Messages 的 `output_config.effort` 和模型后缀。对映射后明确不支持的档位返回 400，提示可用值，不重试、不调用上游。使用日期快照、公有别名和原始模型名各测一次。**GPT-6.3 Codex 的 `disabled` 表示持久推理，不能当成 `none` 处理。**
 
-## 04 · 推理后缀覆盖显式偏好
+### 04 · 推理后缀覆盖显式偏好
 
 **复现**：向普通 `/v1/responses` 提交以下请求。
 
@@ -135,13 +156,13 @@ P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，�
 {"model":"gpt-6.3-astra-max","input":"hi","reasoning":{"effort":"disabled"}}
 ```
 
-[OpenAI](../relay/channel/openai/adaptor.go#L594) 和 [Codex](../relay/channel/codex/adaptor.go#L103) 都把出站模型改为 `gpt-6.3-astra`，同时把 `disabled` 改成了 `max`。这会改变客户端要求的推理模式。[Chat](../relay/channel/openai/adaptor.go#L324) 也会直接覆盖显式 `reasoning_effort`。
+[OpenAI](../relay/channel/openai/adaptor.go#L603) 和 [Codex](../relay/channel/codex/adaptor.go#L101) 都把出站模型改为 `gpt-6.3-astra`，同时把 `disabled` 改成了 `max`。这会改变客户端要求的推理模式。[Chat](../relay/channel/openai/adaptor.go#L324) 也会直接覆盖显式 `reasoning_effort`。
 
 **建议与验收**：建议把后缀视为缺省值。剥离已识别的后缀后，仅在请求未显式指定档位时填入推导值。若某些渠道把后缀作为强制策略，应明确配置冲突处理方式，保留管理员有意设置的覆盖规则。该优先级是本项目的设计建议。
 
 至少覆盖“只有后缀”“只有显式值”“两者冲突”“管理员强制覆盖”四种组合。核对最终模型、档位和日志，同时检查 `summary`、`mode`、`context`、`experimental` 均未被整个替换。
 
-## 05 · 会话中途切换推理模式后，日志仍显示旧值
+### 05 · 会话中途切换推理模式后，日志仍显示旧值
 
 **复现**：向 `/v1/responses` 发送以下含会话更新的请求。
 
@@ -169,7 +190,7 @@ P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，�
 
 **可选运营功能**：参考版本还提供[分组推理上限](https://github.com/Wei-Shaw/sub2api/blob/v0.2.29/backend/internal/service/openai_reasoning_effort_policy.go#L531)。如果引入限制，需要同时处理实验字段、顶层 `disabled` 和会话更新三种入口。未配置上限时保留请求。配置后只处理当前生效的设置，避免过期的历史更新触发拒绝。详细用例见[持久推理测试](https://github.com/Wei-Shaw/sub2api/blob/v0.2.29/backend/internal/service/openai_gpt63_test.go#L26)。
 
-## 06 · Codex Compact 在解析推理后缀前返回
+### 06 · Codex Compact 在解析推理后缀前返回
 
 **复现**：通过 Codex 渠道向 `/v1/responses/compact` 提交以下请求，并与普通 `/v1/responses` 对比。
 
@@ -181,7 +202,7 @@ P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，�
 
 **建议与验收**：在 Compact 提前返回前完成模型后缀解析和日志赋值，保留 Compact 独立的字段处理。两种端点均应正确识别 `-max`，并按第 04 项保留显式档位。保留内部 Compact 选渠与定价标识，避免把内部后缀发往上游。复查 [Compact 字段测试](../relay/responses_handler_test.go#L11)，确保 Codex 的 `tools`、`reasoning`、`text` 不丢失，也不把这些专用字段无条件加到 OpenAI Compact 请求。
 
-## 07 · Messages 转 OpenAI 丢失推理档位
+### 07 · Messages 转 OpenAI 丢失推理档位
 
 **复现**：向 `/v1/messages` 发送以下请求，选择 OpenAI 渠道，分别关闭和开启匹配该模型的 Chat 转 Responses 策略。
 
@@ -194,15 +215,15 @@ P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，�
 }
 ```
 
-[ClaudeToOpenAIRequest](../service/convert.go#L35) 只在 OpenRouter 分支读取 `GetEfforts()`。普通 OpenAI 分支没有生成 `reasoning_effort`。继续调用 [Chat 转 Responses](../service/openaicompat/chat_to_responses.go#L394) 时也没有可供转换的值。两步的序列化结果都缺少客户端要求的 `max`。
+[ClaudeToOpenAIRequest](../service/convert.go#L35) 只在 OpenRouter 分支读取 `GetEfforts()`。普通 OpenAI 分支没有生成 `reasoning_effort`。继续调用 [Chat 转 Responses](../service/openaicompat/chat_to_responses.go#L397) 时也没有可供转换的值。两步的序列化结果都缺少客户端要求的 `max`。
 
 **建议与验收**：在目标模型支持时，显式映射 `output_config.effort`。Chat 出站应带 `reasoning_effort="max"`，Responses 出站应带 `reasoning.effort="max"`。检查有无后缀、模型映射、`thinking.type="disabled"` 和冲突输入。参考版本将 Anthropic 的关闭思考语义映射为 `none`，再按模型能力校验，不能直接映射为 Codex 持久推理的 `disabled`。参见 [Anthropic 转 Responses](https://github.com/Wei-Shaw/sub2api/blob/v0.2.29/backend/internal/pkg/apicompat/anthropic_to_responses.go#L469)。
 
-## 08 · 模型识别过宽，又遗漏部分别名
+### 08 · 模型识别过宽，又遗漏部分别名
 
-[模型家族识别](../dto/openai_request.go#L226)使用 `gpt-6` 前缀，[后缀解析](../setting/reasoning/suffix.go#L30)则对原始字符串做区分大小写的匹配。两处对模型名的处理并不一致。
+首次审查时，[模型家族识别](../dto/gpt6.go#L69)使用 `gpt-6` 前缀，[后缀解析](../setting/reasoning/suffix.go#L30)则对原始字符串做区分大小写的匹配。两处对模型名的处理并不一致。
 
-| 输入 | 当前行为 | 建议验收结果 |
+| 输入 | 首次审查时的行为 | 建议验收结果 |
 | --- | --- | --- |
 | `gpt-6.3-astra-2026-12-11-max` | 正确解析 | 保留日期，推导 `max` |
 | `openai/gpt-6.3-astra-max` | 实测 OpenAI Responses 保留了 `-max` 和 `temperature` | 按已知模型匹配能力，按渠道约定保留或处理供应商前缀 |
@@ -212,15 +233,15 @@ P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，�
 
 **建议**：为能力判断生成规范化的匹配名称，保留原始请求名、渠道映射名和日期快照。用明确的模型边界匹配已知型号，避免全局替换自定义部署名。参考 [GPT63ModelID](https://github.com/Wei-Shaw/sub2api/blob/v0.2.29/backend/internal/pkg/openai/constants.go#L264) 和[快照、别名测试](https://github.com/Wei-Shaw/sub2api/blob/v0.2.29/backend/internal/service/openai_gpt63_test.go#L242)。
 
-## 09 · 开启请求体透传后，兼容处理不生效
+### 09 · 开启请求体透传后，兼容处理不生效
 
 **复现条件**：重复第 02、03 项，分别只开启全局 `pass_through_request_enabled` 和只开启渠道 `pass_through_body_enabled`，检查实际发出的请求体。
 
-[Chat 透传](../relay/compatible_handler.go#L97)读取原始请求体。[Responses 透传](../relay/responses_handler.go#L69)对普通 Responses 另有图像生成工具过滤，但不会执行本次适配器新增的后缀拆分、档位处理和采样字段清理。参考版本的[原生、映射和透传测试](https://github.com/Wei-Shaw/sub2api/blob/v0.2.29/backend/internal/service/openai_gpt63_test.go#L363)对这些路径设置了统一预期。
+[Chat 透传](../relay/compatible_handler.go#L107)读取原始请求体。[Responses 透传](../relay/responses_handler.go#L69)对普通 Responses 另有图像生成工具过滤，但不会执行本次适配器新增的后缀拆分、档位处理和采样字段清理。参考版本的[原生、映射和透传测试](https://github.com/Wei-Shaw/sub2api/blob/v0.2.29/backend/internal/service/openai_gpt63_test.go#L363)对这些路径设置了统一预期。
 
 **建议与验收**：先明确站点对透传的承诺。依赖现有行为的渠道应保留默认语义。若提供可选的 GPT 兼容处理，只操作明确指定的字段，保留未知扩展字段、显式零值、历史输入及既有工具过滤行为。测试全局、渠道、均关闭三种组合，并检查原始请求名与映射模型名不同时的出站结果。
 
-## 10 · 默认模型目录、选渠与定价需要联合检查
+### 10 · 默认模型目录、选渠与定价需要联合检查
 
 [OpenAI 模型列表](../relay/channel/openai/constant.go#L49)、[Codex 模型列表](../relay/channel/codex/constants.go#L8)、[内置模型倍率](../setting/ratio_setting/model_ratio.go#L99)和[缓存倍率](../setting/ratio_setting/cache_ratio.go#L39)在审查基线上均未列出 GPT-6.x。模型列表影响预设选项，部署中可以另行配置渠道和价格。
 
@@ -237,11 +258,11 @@ P0 建议在开放相关流量前解决。P1 涉及特定客户端和端点，�
 
 **实现建议**：如需自动回退，优先精确匹配，仅对已知推理后缀尝试基础模型。权限检查不能因名称回退而扩大访问范围。同步检查渠道映射、线路独立价格、用户倍率、Compact 计价和日志，覆盖有缓存与无缓存两条路径。避免仅修改全局名称匹配函数就改变既有定价。
 
-## 回归检查与实施顺序
+## 首次审查的回归检查与实施顺序
 
 ### 已运行的本地检查
 
-在 new-api 仓库根目录执行以下命令可复查当前测试。审查时有测试的包均通过，`service/openaicompat` 没有独立测试文件。临时转换验证没有加入仓库，以下命令不覆盖本文全部复现情形。
+首次审查时已有测试均通过。复审版本已补充 [Chat 转 Responses 的独立测试](../service/openaicompat/chat_to_responses_test.go#L12)。以下命令不包含临时复现用例。
 
 ```bash
 go test -count=1 ./dto ./relay ./relay/channel/openai ./relay/channel/codex \
@@ -262,33 +283,33 @@ go test -count=1 ./service -run 'ChatCompletions|Responses|ClaudeToOpenAI|Reason
 
 ## 修复记录与决策说明（2026-12-13）
 
-### 已修复项（01–08）
+### 本次提交的修复内容（01–08）
 
 1. **01 · Chat / Messages 携带工具调用自动路由 Responses**
    - 在 [dto/gpt6.go](../dto/gpt6.go) 新增 `RequiresResponsesForToolCalls`、`HasChatToolDefinitions`、`HasLegacyFunctions`、`HasClaudeToolDefinitions`，精确区分必须走 Responses 的型号（GPT-6.1 Sol/Terra、GPT-6.2 Sol/Astra、GPT-6.3 Astra）与仅非 `none` 档位需要 Responses 的型号（GPT-6 Sol/Luna）。
-   - 在 [relay/chat_completions_via_responses.go](../relay/chat_completions_via_responses.go)、[relay/compatible_handler.go](../relay/compatible_handler.go) 与 [relay/claude_handler.go](../relay/claude_handler.go) 统一路由判断：全局策略同时匹配原始模型名与映射后的 `UpstreamModelName`；非透传模式下，遇到必须走 Responses 的 GPT-6 工具请求时，对 OpenAI / Azure / Codex 渠道自动转走 `chatCompletionsViaResponses` 并将响应转换回客户端格式，对不支持 Responses 的纯 Chat 渠道（排除 OpenRouter）直接返回 HTTP 400 + `SkipRetry`。
+   - 在 [relay/chat_completions_via_responses.go](../relay/chat_completions_via_responses.go)、[relay/compatible_handler.go](../relay/compatible_handler.go) 与 [relay/claude_handler.go](../relay/claude_handler.go) 统一路由判断：全局策略同时匹配原始模型名与映射后的 `UpstreamModelName`；非透传模式下，遇到必须走 Responses 的 GPT-6 工具请求时，对 OpenAI / Azure / Codex 渠道自动转走 `chatCompletionsViaResponses` 并将响应转换回客户端格式，OpenRouter 继续走自己的 Chat 路径。其余渠道在未命中全局策略时返回 HTTP 400 和 `SkipRetry`，包括第 13 项中的高级自定义渠道。
    - 在 [service/openaicompat/chat_to_responses.go](../service/openaicompat/chat_to_responses.go) 中明确拒绝旧式 `functions`/`function_call`（返回 400，避免转换时静默丢失函数定义），并在 `reasoning_effort="none"` 时不再强行设置 `summary="detailed"`。
-2. **02 · 完整清理采样与 logprobs 字段**
+2. **02 · 适配器清理采样与 logprobs 字段**
    - 在 [dto/gpt6.go](../dto/gpt6.go) 新增 `StripGPT6ResponsesLogprobsInclude`，移除 `include` 中所有 `message.output_text.logprobs` 并保留其余项与顺序。
-   - 在 [relay/channel/openai/adaptor.go](../relay/channel/openai/adaptor.go)（Chat 与 Responses）和 [relay/channel/codex/adaptor.go](../relay/channel/codex/adaptor.go) 同步清理 `top_logprobs` 及 Responses `include` 中的 `message.output_text.logprobs`；允许采样的场景（如 `gpt-6-sol` 使用 `none`）仍保留显式 `0` 值。
+   - 在 [relay/channel/openai/adaptor.go](../relay/channel/openai/adaptor.go)（Chat 与 Responses）和 [relay/channel/codex/adaptor.go](../relay/channel/codex/adaptor.go) 清理 `top_logprobs` 及 Responses `include` 中的 `message.output_text.logprobs`。OpenAI 路径在允许采样的场景（如 `gpt-6-sol` 使用 `none`）保留显式 `0` 值。Codex 普通请求仍移除 `temperature` 和 `top_p`。
 3. **03 · 按具体 GPT-6 型号前置校验推理档位**
    - 在 [dto/gpt6.go](../dto/gpt6.go) 实现 `ValidateGPT6ReasoningEffort`：对 `gpt-6.3-astra`、`gpt-6.2-sol/astra`、`gpt-6.1-sol` 拒绝 `none` 与 `minimal`，对 `gpt-6.1-terra` 拒绝 `minimal` 并允许 `none`，同时显式放行 GPT-6.3 Codex 持久推理 wire 值 `disabled`。
    - 校验失败直接返回 HTTP 400 + `SkipRetry`，不触发渠道重试或上游调用。
 4. **04 · 推理后缀改为缺省值，避免覆盖显式配置**
    - [relay/channel/openai/adaptor.go](../relay/channel/openai/adaptor.go) 与 [relay/channel/codex/adaptor.go](../relay/channel/codex/adaptor.go) 在剥离已识别后缀时，仅在请求体未显式指定 `effort` 且未配置 `reasoning.experimental.persistent` 时写入推导值，完整保留 `summary`、`mode`、`context`、`experimental`。
-5. **05 · `configuration_update` 与持久推理准确记录到消费日志**
+5. **05 · 根据 `configuration_update` 与持久推理设置记录推理模式**
    - 在 [dto/gpt6.go](../dto/gpt6.go) 实现只读解析 `ResolveResponsesEffectiveReasoningEffort`：按序扫描最后一条包含有效推理档位的 `configuration_update`（忽略尾部空项或未知值，不修改 `input` 原文以免破坏提示词缓存），并识别 `reasoning.experimental.persistent` 与 GPT-6.3 `disabled`，将本轮生效状态（如 `persistent` 或切换后的 `high`）写入 `RelayInfo.ReasoningEffort`。
 6. **06 · Codex Compact 在提前返回前完成推理后缀解析与校验**
    - 在 [relay/channel/codex/adaptor.go](../relay/channel/codex/adaptor.go) 将模型后缀解析、档位校验和日志赋值提前到 `if isCompact` 之前，确保 Compact 出站模型名不再携带 `-max` 等后缀，同时保留 Compact 独立字段约定（不强制改写 `store=false`）。
 7. **07 · `/v1/messages` 转 OpenAI 透传推理档位**
    - 在 [service/convert.go](../service/convert.go) 非 OpenRouter 分支中，将 `thinking.type="disabled"` 优先映射为 `reasoning_effort="none"`（不映射为 Codex 持久推理 `disabled`），其余情况透传 `output_config.effort` 到 `reasoning_effort`，下游 Chat 与 Chat 转 Responses 均可正确接收并校验。
 8. **08 · 收紧模型识别边界并兼容供应商前缀与别名**
-   - 在 [dto/gpt6.go](../dto/gpt6.go) 与 [setting/reasoning/suffix.go](../setting/reasoning/suffix.go) 统一使用规范化匹配（兼容 `openai/` 前缀、大小写与下划线如 `GPT_6.3_ASTRA`、以及 `YYYY-MM-DD` 日期快照），按版本边界严格区分 `gpt-6` 与 `gpt-60-custom`，继续保留 `gpt-5.1-codex-max`、`qwen-max` 等真实模型名，并在 OpenAI Chat 适配层跳过 OpenRouter 分支。
+   - [dto/gpt6.go](../dto/gpt6.go) 已规范化模型能力匹配（兼容 `openai/` 前缀、大小写与下划线如 `GPT_6.3_ASTRA`、以及 `YYYY-MM-DD` 日期快照），按版本边界严格区分 `gpt-6` 与 `gpt-60-custom`，继续保留 `gpt-5.1-codex-max`、`qwen-max` 等真实模型名，并在 OpenAI Chat 适配层跳过 OpenRouter 分支。[后缀解析](../setting/reasoning/suffix.go#L30) 仍只接受连字符分隔的档位，见第 18 项。
 
 ### 不修复项及原因（09、10）
 
 * **09 · 请求体透传模式（`pass_through_request_enabled` / `pass_through_body_enabled`）保持现状**
-  - **原因**：在本项目中，开启请求体透传的明确语义就是“跳过协议转换、字段删改与适配逻辑，将原始请求体原样转发给上游”。已有依赖透传的渠道默认信任该行为；若在透传路径强行改写模型名、删除采样字段或拦截参数，既违背透传本身的契约，也容易对定制上游或扩展字段引入不可预期副作用。需要自动兼容清理的渠道保持默认的非透传模式即可。
+  - **原因**：开启请求体透传时跳过本次 GPT-6 适配逻辑。普通 Responses 仍执行既有的[图像生成工具过滤](../relay/responses_handler.go#L79)，不保证逐字节原样转发。已有依赖透传的渠道默认信任该行为；若在透传路径强行改写模型名、删除采样字段或拦截参数，既违背透传本身的契约，也容易对定制上游或扩展字段引入不可预期副作用。需要自动兼容清理的渠道保持默认的非透传模式即可。
 * **10 · 默认模型目录与后缀名自动回退选渠/计价保持现状**
   - **原因**：
     1. 本项目已具备完整的后台手动模型定价、线路独立定价及动态计费表达式（含上下文阶梯翻倍），平时新模型与阶梯价格均按实际运营成本在后台维护，不依赖内置静态倍率表。
@@ -304,5 +325,243 @@ go vet ./dto ./setting/reasoning ./relay/channel/openai ./relay/channel/codex ./
 go test -count=1 ./dto ./relay ./relay/channel/openai ./relay/channel/codex \
   ./setting/reasoning ./service/openaicompat ./setting/ratio_setting ./relay/helper
 go test -count=1 ./service -run 'ChatCompletions|Responses|ClaudeToOpenAI|Reasoning'
+go build ./...
+```
+
+## 第二轮审查记录（44ce165cb）
+
+### 复审验证范围
+
+除特别说明外，以下用例使用 `gpt-6.3-astra`，关闭全局和渠道请求体透传，关闭全局 Chat 转 Responses 策略，清空参数覆盖。需要触发自动路由时，使用第 01 项的 `ping` 工具请求。测试模型别名时应明确配置该别名的渠道、权限和价格，或直接调用适配器，避免在协议转换前就被选渠或价格检查拦截。
+
+复审时在仓库根目录执行了以下检查，均通过。
+
+```bash
+go test -count=1 ./dto ./relay ./relay/channel/openai ./relay/channel/codex \
+  ./setting/reasoning ./service/openaicompat ./setting/ratio_setting ./relay/helper ./service
+go vet ./dto ./setting/reasoning ./relay/channel/openai ./relay/channel/codex ./service/openaicompat ./relay
+go build ./...
+```
+
+另用 Go 的 `-overlay` 临时加载测试，分别调用请求转换器、路由判断、响应处理器和普通倍率结算函数。第 11、12 项使用内存中的 JSON 和 SSE 响应，第 13–18 项检查本地各处理步骤的输出。临时测试已移除，上述命令只运行仓库内已有检查。下文的验收条件供后续补充回归测试使用。
+
+### 11 混合输出丢失工具调用
+
+**P0 · Chat / Messages 的响应回转。** [已有模拟上游用例](../relay/gpt6_compat_test.go#L112)覆盖仅包含函数调用的响应。如果模型先描述准备执行的操作，再发出调用，客户端可能只看到说明文字并结束本轮。
+
+**复现**：让模拟上游在一次非流式 Responses 响应中返回以下两个输出项。
+
+```json
+{
+  "model": "gpt-6.3-astra",
+  "status": "completed",
+  "output": [
+    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "calling ping"}]},
+    {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "ping", "arguments": "{}"}
+  ],
+  "usage": {"input_tokens": 100, "output_tokens": 5, "total_tokens": 105}
+}
+```
+
+流式用例按顺序发送 `response.output_text.delta`（内容为 `calling ping`）、`response.output_item.done`（携带上面的函数调用）、`response.completed` 和 `[DONE]`。两条 Chat 路径都只返回了文本，未出现 `call_1`，结束原因为 `stop`。
+
+| 位置 | 根因与修复要点 |
+| --- | --- |
+| [非流式转换](../service/openaicompat/responses_to_chat.go#L45) | 仅在文本为空时收集函数调用，且[写入调用时清空文本](../service/openaicompat/responses_to_chat.go#L78)。两处应一起调整，让 `content` 和 `tool_calls` 同时存在 |
+| [流式工具增量](../relay/channel/openai/chat_via_responses.go#L233) | 只要文本缓冲区非空就跳过工具增量。[正常完成](../relay/channel/openai/chat_via_responses.go#L487)和[流结束兜底](../relay/channel/openai/chat_via_responses.go#L532)也要求文本为空才返回 `tool_calls` |
+| [Claude 非流式回转](../service/convert.go#L625) | 按结束原因二选一输出工具或文本。修复 Chat 后还需同时生成 `text` 和 `tool_use` 内容块，防止文字再次丢失 |
+
+**验收**：覆盖仅文本、仅工具、先文本后工具、先工具后文本、并行两个工具。Chat 保留文本与每个调用的 ID、名称和完整参数，有调用时以 `tool_calls` 结束。Claude 保留对应的内容块并以 `tool_use` 结束。流式用例还需拼接参数增量，确认完成事件没有重复追加参数，下一轮工具结果仍关联到 `call_1`。
+
+### 12 缓存写入用量丢失
+
+**P0 · 响应用量与结算。** [原生 Responses](../relay/channel/openai/relay_responses.go#L54) 会传递缓存写入量。自动转到 Responses 后，[非流式](../service/openaicompat/responses_to_chat.go#L32)与[流式](../relay/channel/openai/chat_via_responses.go#L467)只复制缓存读取、图片和音频计数。两条路径都把下例中的 40 个写入 token 变成了 0，缓存读取仍为 4。
+
+**复现**：将以下对象作为非流式响应的 `usage`，或流式 `response.completed` 事件的 `response.usage`。单独返回函数调用也能复现，无需触发第 11 项。
+
+```json
+{
+  "input_tokens": 100,
+  "output_tokens": 5,
+  "total_tokens": 105,
+  "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 40}
+}
+```
+
+**结算对照**：使用项目的 [calculateTextQuotaSummary](../service/text_quota.go#L367)，模型和分组倍率均为 1，输出倍率为 2，缓存读取倍率为 0.1，写入倍率为 1.25。先传入非流式转换得到的用量，再仅恢复 `PromptTokensDetails.CacheWriteTokens` 并重新计算。
+
+| 用量来源 | 普通输入 | 缓存读取 | 缓存写入 | 输出 | 取整后的额度 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 当前转换结果 | 100 − 4 = 96 | 4 × 0.1 | 0 | 5 × 2 | 106.4 → **106** |
+| 恢复写入计数后 | 100 − 4 − 40 = 56 | 4 × 0.1 | 40 × 1.25 | 5 × 2 | 116.4 → **116** |
+
+本例差额为 10 个额度单位。总 token 数仍是 105，错误来自 40 个写入 token 被当作普通输入计算。实际差额取决于上游用量和站点价格。此处没有对生产账单、按次价格或阶梯表达式做金额推断，也无需改变第 10 项的定价决定。
+
+**建议与验收**：两条回转路径均应把 `cache_write_tokens` 和兼容字段 `cached_creation_tokens` 传递到 `PromptTokensDetails`，复用 [CacheCreationTokensTotal](../dto/openai_response.go#L272) 的取大、去重规则。[结算入口](../service/text_quota.go#L397)和[写入价格计算](../service/text_quota.go#L451)已有对应处理。将[现有结算测试](../service/text_quota_test.go#L283)扩展到经过协议转换的用量，分别覆盖仅原生字段、仅兼容字段、两者并存和无写入。对上例检查流式和非流式都保留 40 个写入 token，普通倍率结算为 116，消费日志与结算一致。
+
+### 13 高级自定义渠道被提前拒绝
+
+**P1 · 新路由判断引入的回归。** 给高级自定义渠道配置有效的上游地址，并在 `advanced_custom` 中设置以下[路由](../dto/channel_settings.go#L76)。保持全局转换策略关闭，使用第 01 项的 Chat 工具请求。
+
+```json
+{
+  "advanced_routes": [{
+    "incoming_path": "/v1/chat/completions",
+    "upstream_path": "/v1/responses",
+    "converter": "openai_chat_completions_to_openai_responses"
+  }]
+}
+```
+
+直接调用[高级自定义适配器](../relay/channel/advancedcustom/adaptor.go#L58)，可得到 `OpenAIResponsesRequest`。它也有对应的[流式与非流式响应处理](../relay/channel/advancedcustom/adaptor.go#L219)。但 [Chat 入口](../relay/compatible_handler.go#L82) 先调用 [shouldRouteChatToResponses](../relay/chat_completions_via_responses.go#L34)，后者按渠道类型判断，返回 400 和 `SkipRetry`，配置的转换器没有执行机会。
+
+**建议与验收**：根据入站路径匹配到的实际转换器判断能力。已配置 Chat 转 Responses 时，由高级自定义适配器负责转换和回转，确保只转换一次并保留自定义路径与认证设置。不要直接把整个渠道类型加入自动路由名单。分别测试已配置转换、仅支持 Chat、全局策略同时命中三种情况。有效配置只发一次上游请求，纯 Chat 渠道明确拒绝且不请求上游。
+
+### 14 参数覆盖后校验和日志失效
+
+**P1 · 非透传请求的处理顺序。** 用普通 OpenAI 渠道发送以下 `/v1/responses` 请求。
+
+```json
+{"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":"high"}}
+```
+
+再配置以下渠道参数覆盖。
+
+```json
+{"reasoning":{"effort":"none"},"temperature":0.8}
+```
+
+本地依次执行适配器和参数覆盖后，最终 JSON 包含 `reasoning.effort="none"` 和 `temperature=0.8`，没有返回校验错误，`RelayInfo.ReasoningEffort` 仍为 `high`。当前顺序使管理员配置可以重新引入已清理字段，也会造成日志与出站请求不一致。
+
+| 路径 | 处理顺序及影响 |
+| --- | --- |
+| [原生 Responses](../relay/responses_handler.go#L98) | 适配器先校验和记录档位，[渠道覆盖](../relay/responses_handler.go#L114)随后执行。本例在此路径复现 |
+| [普通 Chat](../relay/compatible_handler.go#L119) | 同样在转换后[应用覆盖](../relay/compatible_handler.go#L178)，有相同风险 |
+| [Chat 转 Responses](../relay/chat_completions_via_responses.go#L116) | 先覆盖 Chat 字段，再转换并校验。但[路由选择](../relay/compatible_handler.go#L78)发生得更早，覆盖模型、工具或 Sol / Luna 的推理档位时应复查最终路径 |
+
+**建议与验收**：保留管理员覆盖能力，明确覆盖后的最终校验规则。对仍需执行兼容规则的请求，以最终模型、工具和档位决定路由及采样限制，再同步日志。上例应在本地拒绝且不重试。另测合法的 `high` 改为 `max`，确认实际请求和日志均为 `max`。若明确允许某个渠道强制发送特殊参数，日志也应反映实际值。此项不改变第 09 项的透传决定。
+
+### 15 转换丢失请求字段
+
+**P1 · Chat 转 Responses。** 在测试渠道启用 [`allow_service_tier` 和 `allow_safety_identifier`](../dto/channel_settings.go#L37)，保持请求体透传关闭。向 `/v1/chat/completions` 发送以下请求。
+
+```json
+{
+  "model": "gpt-6.3-astra",
+  "messages": [{"role": "user", "content": "hi"}],
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "ping",
+      "strict": true,
+      "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+    }
+  }],
+  "service_tier": "priority",
+  "prompt_cache_key": "key",
+  "prompt_cache_retention": "24h",
+  "safety_identifier": "user1"
+}
+```
+
+转换后仍有 `tools` 和 `input`，下表五个字段均未出现在 Responses 请求中。前一项在解析 Chat 请求时就已丢失，其余四项在构造 Responses 请求时丢失。
+
+| 输入 | 建议的 Responses 输出 | 检查位置 |
+| --- | --- | --- |
+| `tools[].function.strict` | `tools[].strict`，区分未指定、显式 `true` 和显式 `false` | [FunctionRequest](../dto/openai_request.go#L246)缺少对应字段，[工具转换](../service/openaicompat/chat_to_responses.go#L296)也未复制 |
+| `service_tier` | 渠道允许时保留 `priority` | [目标 DTO](../dto/openai_request.go#L858)已有字段 |
+| `prompt_cache_key` | 保留字符串 `key`，避免二次编码 | [源字段](../dto/openai_request.go#L76)是字符串，[目标字段](../dto/openai_request.go#L862)是原始 JSON |
+| `prompt_cache_retention` | 保留 `"24h"` | [构造请求](../service/openaicompat/chat_to_responses.go#L378)时未赋值 |
+| `safety_identifier` | 渠道允许时保留 `user1` | [目标 DTO](../dto/openai_request.go#L867)已有字段 |
+
+**建议与验收**：为可选的 `strict` 使用 `*bool`，保持客户端显式的零值。分别测试上述两个渠道开关开启、关闭和只开启其中一个的组合，确保[原有字段过滤](../relay/common/relay_info.go#L797)仍生效。只在允许的路径上传递受控字段。检查最终出站 JSON，确认工具参数结构、缓存键与保留期限不因自动选路改变。
+
+### 16 Messages 强制工具选择丢失
+
+**P1 · Claude Messages 转 Chat 再转 Responses。** 经 OpenAI 渠道向 `/v1/messages` 发送以下请求。
+
+```json
+{
+  "model": "gpt-6.3-astra",
+  "max_tokens": 200,
+  "messages": [{"role": "user", "content": "hi"}],
+  "output_config": {"effort": "max"},
+  "tools": [{"name": "ping", "input_schema": {"type": "object"}}],
+  "tool_choice": {"type": "tool", "name": "ping"}
+}
+```
+
+本地转换后 `reasoning.effort` 正确保留为 `max`，`tools` 中也有 `ping`，但 `tool_choice` 消失了。客户端原本要求必须调用指定工具，出站请求只表达了工具可用。[ClaudeToOpenAIRequest](../service/convert.go#L82) 遍历了工具定义，未映射选择规则。后续 [Chat 转 Responses](../service/openaicompat/chat_to_responses.go#L318) 已经拿不到原始选择。
+
+| Claude 输入 | 建议的 Responses 输出 |
+| --- | --- |
+| `{"type":"auto"}` | `"tool_choice":"auto"` |
+| `{"type":"any"}` | `"tool_choice":"required"` |
+| `{"type":"none"}` | `"tool_choice":"none"` |
+| `{"type":"tool","name":"ping"}` | `"tool_choice":{"type":"function","name":"ping"}` |
+| 选择对象包含 `"disable_parallel_tool_use":true` | 额外设置 `"parallel_tool_calls":false` |
+
+**验收**：覆盖未提供选择、自动选择、强制任一工具、强制指定工具、禁止调用和禁用并行。用两个工具验证指定名称不会被替换为第一个工具。检查显式 `false` 在序列化后仍存在。结合第 11 项核对工具调用 ID 可以在后续 `tool_result` 中复用。
+
+### 17 Codex 重复注入系统提示词
+
+**P2 · Chat 自动转 Codex Responses。** 将渠道的 `SystemPrompt` 设为 `channel-prompt`，打开 `SystemPromptOverride`，使用第 01 项不含系统消息的请求。实际得到的出站字段为：
+
+```json
+{"instructions":"channel-prompt\nchannel-prompt"}
+```
+
+[Chat 入口](../relay/compatible_handler.go#L87)先调用[系统提示词注入逻辑](../relay/chat_completions_via_responses.go#L54)，转换器随后将消息合并到 `instructions`。[Codex 适配器](../relay/channel/codex/adaptor.go#L59)在覆盖开关开启时又把同一段提示词前置一次。这会增加输入长度，并改变缓存前缀。
+
+**建议与验收**：让一个处理阶段负责注入渠道提示词，避免通过字符串去重误删用户有意重复的内容。对照测试原生 Codex Responses、Chat 自动转换和 Messages 自动转换，覆盖开关开启与关闭、无原始指令、已有 `system`、已有 `developer` 的组合。本例期望 `instructions` 仅含一次 `channel-prompt`，原生 Codex 缺少指令时仍应满足已有的空字符串约定。
+
+### 18 下划线推理后缀未解析
+
+**P2 · 模型名称识别与参数提取不一致。** [能力识别](../dto/gpt6.go#L19)将下划线转换为连字符，[规范模型名](../dto/gpt6.go#L76)也能识别档位。但[后缀解析](../setting/reasoning/suffix.go#L30)先在原始名称中寻找 `-high`、`-none`、`-max` 等后缀，因此不会命中 `_NONE` 或 `_MAX`。
+
+| 输入模型名 | 本地观察 | 建议验收结果 |
+| --- | --- | --- |
+| `GPT_6.3_ASTRA_MAX` | 能识别为 Astra，转换后仍保留完整名称，未填入档位 | 提取 `max`，仅移除已识别的推理后缀 |
+| `GPT_6.3_ASTRA_NONE` | 能识别为 Astra，未提取 `none`，适配器未返回错误 | 未显式指定其他档位时按 Astra 规则返回 400 和 `SkipRetry` |
+| `openai/gpt-6.3-astra-max` | 现有连字符路径能拆分后缀 | 保留供应商前缀及原有行为 |
+
+**建议与验收**：能力判断和后缀提取使用一致的分隔符与大小写规则，只为已知模型解释别名。保留渠道约定的前缀、部署名和日期快照。测试混合大小写、日期快照加下划线后缀、显式档位与后缀冲突，以及 `gpt-60-custom-max`、`gpt-5.1-codex-max`、`qwen-max` 等反例。此处只处理已选渠道的协议转换，不增加基础模型的权限、选渠或计价回退。
+
+### 建议的修复顺序
+
+1. **先处理 11、12**。用同一个模拟上游响应同时断言工具调用、结束原因、缓存用量和结算结果，分别跑流式与非流式。
+2. **再处理 13–16**。从请求入口检查实际路由、出站字段、上游调用次数与日志，特别关注高级自定义渠道、参数覆盖及字段开关。
+3. **最后处理 17、18**。确认提示词只注入一次，别名与标准名称的推理行为一致，保留第 09、10 项既有决策。
+
+### 第二轮问题修复记录（11–18）
+
+* **11 · 混合输出同时保留文本与工具调用**：
+  - [service/openaicompat/responses_to_chat.go](../service/openaicompat/responses_to_chat.go)：移除非流式收集 `function_call` 时的 `text == ""` 限制，不再在写入 `tool_calls` 时清空 `msg.Content`。
+  - [relay/channel/openai/chat_via_responses.go](../relay/channel/openai/chat_via_responses.go)：流式 `sendToolCallDelta` 与 `finish_reason` 判定不再因已有文本输出而跳过工具调用，同时避免 `response.output_item.done` 在增量已完整发送后重复下发空工具块。
+  - [service/convert.go](../service/convert.go)：`ResponseOpenAI2Claude` 在存在 `tool_calls` 且含文本时同时输出 `text` 和 `tool_use` 内容块，结束原因保持 `tool_use`。
+* **12 · 透传缓存写入用量**：
+  - [service/openaicompat/responses_to_chat.go](../service/openaicompat/responses_to_chat.go)、[relay/channel/openai/chat_via_responses.go](../relay/channel/openai/chat_via_responses.go)、[relay/channel/openai/relay_responses.go](../relay/channel/openai/relay_responses.go) 及 [relay/channel/openai/relay_responses_compact.go](../relay/channel/openai/relay_responses_compact.go) 统一传递 `CacheWriteTokens` 与兼容字段 `CachedCreationTokens`，配合 `CacheCreationTokensTotal()` 正确计费，已在 [service/text_quota_test.go](../service/text_quota_test.go) 覆盖转换后用量的普通倍率结算（116 额度）。
+* **13 · 高级自定义渠道按实际路由转换器判断能力**：
+  - [relay/chat_completions_via_responses.go](../relay/chat_completions_via_responses.go)：当 `ChannelTypeAdvancedCustom` 的入站路径已配置 `openai_chat_completions_to_openai_responses` 时，直接交由高级自定义适配器单次转换（避免提前报 400 或与全局策略双重转换）；仅支持 Chat 的路由仍返回 400 + `SkipRetry`。
+  - [relay/channel/advancedcustom/adaptor.go](../relay/channel/advancedcustom/adaptor.go)：`ChatCompletionsRequestToResponsesRequest` 后继续经过 `openaiAdaptor.ConvertOpenAIResponsesRequest` 应用 GPT-6 校验与采样清理。
+* **14 · 参数覆盖后复检 GPT-6 规则并同步日志**：
+  - [relay/chat_completions_via_responses.go](../relay/chat_completions_via_responses.go)、[relay/responses_handler.go](../relay/responses_handler.go) 与 [relay/compatible_handler.go](../relay/compatible_handler.go)：在 `ApplyParamOverrideWithRelayInfo` 之后执行最终 GPT-6 档位校验（不兼容档位返回 400 + `SkipRetry`）、清理覆盖重新引入的采样字段，并同步更新 `RelayInfo.ReasoningEffort`。
+* **15 · Chat 转 Responses 补齐 5 个请求字段**：
+  - [dto/openai_request.go](../dto/openai_request.go) 为 `FunctionRequest` 新增 `Strict *bool`（区分未指定、显式 `true` 和显式 `false`）。
+  - [service/openaicompat/chat_to_responses.go](../service/openaicompat/chat_to_responses.go) 补齐 `tools[].strict`、`service_tier`、`prompt_cache_key`（单次 JSON 编码）、`prompt_cache_retention` 与 `safety_identifier`，并继续受既有 `RemoveDisabledFields` 渠道开关约束。
+* **16 · `/v1/messages` 透传 `tool_choice` 与 `disable_parallel_tool_use`**：
+  - [service/convert.go](../service/convert.go) 将 Claude `tool_choice`（`auto` / `any`→`required` / `none` / `tool`→指定函数）及 `disable_parallel_tool_use: true`→`parallel_tool_calls: false` 完整映射到 OpenAI 请求并透传至 Responses。
+* **17 · 消除 Codex 渠道重复注入系统提示词**：
+  - [relay/compatible_handler.go](../relay/compatible_handler.go) 与 [relay/claude_handler.go](../relay/claude_handler.go) 在目标为 `ChannelTypeCodex` 时不再提前注入 `ChannelSetting.SystemPrompt`，统一交由 Codex 适配器写入 `instructions` 一次。
+* **18 · 统一解析 GPT-6 下划线推理后缀**：
+  - [setting/reasoning/suffix.go](../setting/reasoning/suffix.go) 对 GPT-5.6 / GPT-6 系列同时支持 `_` 与 `-` 分隔的推理后缀（如 `GPT_6.3_ASTRA_MAX`、`GPT_6.3_ASTRA_NONE`、`GPT_6.3_ASTRA_2026_12_11_MAX`），并继续排除 `gpt-60-custom_max`、`gpt-5.1-codex-max`、`qwen-max`、`custom_model_high`。
+
+本地已全部通过：
+
+```bash
+go vet ./dto ./setting/reasoning ./relay/channel/openai ./relay/channel/codex ./relay/channel/advancedcustom ./service/openaicompat
+go test -count=1 ./dto ./relay ./relay/channel/openai ./relay/channel/codex \
+  ./relay/channel/advancedcustom ./setting/reasoning ./service/openaicompat \
+  ./setting/ratio_setting ./relay/helper ./service
 go build ./...
 ```

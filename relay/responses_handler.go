@@ -117,6 +117,11 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 			if err != nil {
 				return newAPIErrorFromParamOverride(err)
 			}
+			var overrideErr *types.NewAPIError
+			jsonData, overrideErr = finalizeGPT6ResponsesJSONAfterOverride(jsonData, info)
+			if overrideErr != nil {
+				return overrideErr
+			}
 		}
 
 		logger.LogDebug(c, "requestBody: %s", jsonData)

@@ -95,6 +95,35 @@ func ClaudeToOpenAIRequest(claudeRequest dto.ClaudeRequest, info *relaycommon.Re
 	}
 	openAIRequest.Tools = openAITools
 
+	if claudeRequest.ToolChoice != nil {
+		if strChoice, ok := claudeRequest.ToolChoice.(string); ok {
+			if trimmed := strings.TrimSpace(strChoice); trimmed != "" {
+				openAIRequest.ToolChoice = trimmed
+			}
+		} else if tc, err := common.Any2Type[dto.ClaudeToolChoice](claudeRequest.ToolChoice); err == nil {
+			switch strings.ToLower(strings.TrimSpace(tc.Type)) {
+			case "auto":
+				openAIRequest.ToolChoice = "auto"
+			case "any":
+				openAIRequest.ToolChoice = "required"
+			case "none":
+				openAIRequest.ToolChoice = "none"
+			case "tool":
+				if name := strings.TrimSpace(tc.Name); name != "" {
+					openAIRequest.ToolChoice = map[string]any{
+						"type": "function",
+						"function": map[string]any{
+							"name": name,
+						},
+					}
+				}
+			}
+			if tc.DisableParallelToolUse {
+				openAIRequest.ParallelTooCalls = lo.ToPtr(false)
+			}
+		}
+	}
+
 	// Convert messages
 	openAIMessages := make([]dto.Message, 0)
 
@@ -622,8 +651,15 @@ func ResponseOpenAI2Claude(openAIResponse *dto.OpenAITextResponse, info *relayco
 	}
 	for _, choice := range openAIResponse.Choices {
 		stopReason = stopReasonOpenAI2Claude(choice.FinishReason)
-		if choice.FinishReason == "tool_calls" {
-			for _, toolUse := range choice.Message.ParseToolCalls() {
+		toolCalls := choice.Message.ParseToolCalls()
+		textContent := choice.Message.StringContent()
+		if choice.FinishReason == "tool_calls" || len(toolCalls) > 0 {
+			if textContent != "" {
+				textBlock := dto.ClaudeMediaMessage{Type: "text"}
+				textBlock.SetText(textContent)
+				contents = append(contents, textBlock)
+			}
+			for _, toolUse := range toolCalls {
 				claudeContent := dto.ClaudeMediaMessage{}
 				claudeContent.Type = "tool_use"
 				claudeContent.Id = toolUse.ID
@@ -639,7 +675,7 @@ func ResponseOpenAI2Claude(openAIResponse *dto.OpenAITextResponse, info *relayco
 		} else {
 			claudeContent := dto.ClaudeMediaMessage{}
 			claudeContent.Type = "text"
-			claudeContent.SetText(choice.Message.StringContent())
+			claudeContent.SetText(textContent)
 			contents = append(contents, claudeContent)
 		}
 	}

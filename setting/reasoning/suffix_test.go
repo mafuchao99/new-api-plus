@@ -38,10 +38,40 @@ func TestParseOpenAIReasoningEffortFromModelSuffix(t *testing.T) {
 			wantBase:   "GPT_6.3_ASTRA",
 		},
 		{
+			name:       "underscore separated gpt-6.3 max suffix",
+			model:      "GPT_6.3_ASTRA_MAX",
+			wantEffort: "max",
+			wantBase:   "GPT_6.3_ASTRA",
+		},
+		{
+			name:       "underscore separated gpt-6.3 none suffix",
+			model:      "GPT_6.3_ASTRA_NONE",
+			wantEffort: "none",
+			wantBase:   "GPT_6.3_ASTRA",
+		},
+		{
+			name:       "underscore date snapshot gpt-6.3 max suffix",
+			model:      "GPT_6.3_ASTRA_2026_12_11_MAX",
+			wantEffort: "max",
+			wantBase:   "GPT_6.3_ASTRA_2026_12_11",
+		},
+		{
 			name:       "gpt-60 custom model preserves -max",
 			model:      "gpt-60-custom-max",
 			wantEffort: "",
 			wantBase:   "gpt-60-custom-max",
+		},
+		{
+			name:       "gpt-60 custom model preserves _max",
+			model:      "gpt-60-custom_max",
+			wantEffort: "",
+			wantBase:   "gpt-60-custom_max",
+		},
+		{
+			name:       "non-gpt underscore model preserves _high",
+			model:      "custom_model_high",
+			wantEffort: "",
+			wantBase:   "custom_model_high",
 		},
 		{
 			name:       "gpt-6.2 xhigh suffix",

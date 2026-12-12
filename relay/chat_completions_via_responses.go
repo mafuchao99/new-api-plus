@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,8 +20,27 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func shouldRouteChatToResponses(info *relaycommon.RelayInfo, hasTools bool, effectiveEffort string) (bool, *types.NewAPIError) {
+func advancedCustomHandlesChatToResponses(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if info == nil || info.ChannelType != constant.ChannelTypeAdvancedCustom || info.ChannelOtherSettings.AdvancedCustom == nil {
+		return false
+	}
+	incomingPath := ""
+	if c != nil && c.Request != nil && c.Request.URL != nil {
+		incomingPath = c.Request.URL.Path
+	} else {
+		incomingPath = strings.Split(info.RequestURLPath, "?")[0]
+	}
+	route, ok := info.ChannelOtherSettings.AdvancedCustom.MatchPath(incomingPath)
+	return ok && strings.TrimSpace(route.Converter) == dto.AdvancedCustomConverterOpenAIChatCompletionsToOpenAIResponses
+}
+
+func shouldRouteChatToResponses(c *gin.Context, info *relaycommon.RelayInfo, hasTools bool, effectiveEffort string) (bool, *types.NewAPIError) {
 	if info == nil {
+		return false, nil
+	}
+	// Advanced custom channels with an explicit Chat->Responses route perform the
+	// conversion inside their own adaptor; avoid double-converting or rejecting them.
+	if advancedCustomHandlesChatToResponses(c, info) {
 		return false, nil
 	}
 	if service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) ||
@@ -49,6 +69,91 @@ func shouldRouteChatToResponses(info *relaycommon.RelayInfo, hasTools bool, effe
 			types.ErrOptionWithSkipRetry(),
 		)
 	}
+}
+
+func finalizeGPT6ResponsesJSONAfterOverride(jsonData []byte, info *relaycommon.RelayInfo) ([]byte, *types.NewAPIError) {
+	var req dto.OpenAIResponsesRequest
+	if err := common.Unmarshal(jsonData, &req); err != nil {
+		return jsonData, nil
+	}
+	rawEffort, logEffort := dto.ResolveResponsesEffectiveReasoningEffort(&req)
+	if dto.IsOpenAIGPT6Model(req.Model) {
+		if req.Reasoning != nil {
+			if err := dto.ValidateGPT6ReasoningEffort(req.Model, req.Reasoning.Effort); err != nil {
+				return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+			}
+		}
+		if err := dto.ValidateGPT6ReasoningEffort(req.Model, rawEffort); err != nil {
+			return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+		}
+		if !strings.EqualFold(rawEffort, "none") {
+			var payload map[string]json.RawMessage
+			if err := common.Unmarshal(jsonData, &payload); err == nil {
+				changed := false
+				for _, key := range []string{"temperature", "top_p", "top_logprobs"} {
+					if _, exists := payload[key]; exists {
+						delete(payload, key)
+						changed = true
+					}
+				}
+				if inc, exists := payload["include"]; exists {
+					cleaned := dto.StripGPT6ResponsesLogprobsInclude(inc)
+					if string(cleaned) != string(inc) {
+						if len(cleaned) == 0 {
+							delete(payload, "include")
+						} else {
+							payload["include"] = cleaned
+						}
+						changed = true
+					}
+				}
+				if changed {
+					if encoded, err := common.Marshal(payload); err == nil {
+						jsonData = encoded
+					}
+				}
+			}
+		}
+	}
+	if info != nil && logEffort != "" {
+		info.ReasoningEffort = logEffort
+	}
+	return jsonData, nil
+}
+
+func finalizeGPT6ChatJSONAfterOverride(jsonData []byte, info *relaycommon.RelayInfo) ([]byte, *types.NewAPIError) {
+	var req dto.GeneralOpenAIRequest
+	if err := common.Unmarshal(jsonData, &req); err != nil {
+		return jsonData, nil
+	}
+	if info != nil && info.ChannelType != constant.ChannelTypeOpenRouter && dto.IsOpenAIGPT6Model(req.Model) {
+		if err := dto.ValidateGPT6ReasoningEffort(req.Model, req.ReasoningEffort); err != nil {
+			return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+		}
+		if !strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "none") {
+			var payload map[string]json.RawMessage
+			if err := common.Unmarshal(jsonData, &payload); err == nil {
+				changed := false
+				for _, key := range []string{"temperature", "top_p", "logprobs", "top_logprobs"} {
+					if _, exists := payload[key]; exists {
+						delete(payload, key)
+						changed = true
+					}
+				}
+				if changed {
+					if encoded, err := common.Marshal(payload); err == nil {
+						jsonData = encoded
+					}
+				}
+			}
+		}
+	}
+	if info != nil {
+		if eff := strings.TrimSpace(req.ReasoningEffort); eff != "" {
+			info.ReasoningEffort = eff
+		}
+	}
+	return jsonData, nil
 }
 
 func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest) {

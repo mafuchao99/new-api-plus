@@ -329,6 +329,34 @@ func TestCalculateTextQuotaSummaryBillsOpenAICacheWriteTokens(t *testing.T) {
 		require.Equal(t, 4884, summary.Quota)
 	})
 
+	t.Run("converted Responses-to-Chat usage preserves cache_write_tokens", func(t *testing.T) {
+		_, usage, err := ResponsesResponseToChatCompletionsResponse(&dto.OpenAIResponsesResponse{
+			Model: "gpt-6.3-astra",
+			Output: []dto.ResponsesOutput{
+				{
+					Type:    "message",
+					Role:    "assistant",
+					Content: []dto.ResponsesOutputContent{{Type: "output_text", Text: "ok"}},
+				},
+			},
+			Usage: &dto.Usage{
+				InputTokens:  100,
+				OutputTokens: 5,
+				TotalTokens:  105,
+				InputTokensDetails: &dto.InputTokenDetails{
+					CachedTokens:     4,
+					CacheWriteTokens: 40,
+				},
+			},
+		}, "chatcmpl_cache_write")
+		require.NoError(t, err)
+
+		summary := calculateTextQuotaSummary(ctx, relayInfo, usage)
+		require.Equal(t, 40, summary.CacheCreationTokens)
+		// (100 - 4 - 40) + 4*0.1 + 40*1.25 + 5*2 = 56 + 0.4 + 50 + 10 = 116.4 -> 116.
+		require.Equal(t, 116, summary.Quota)
+	})
+
 	t.Run("compatible fields use larger non-negative value", func(t *testing.T) {
 		details := dto.InputTokenDetails{CachedCreationTokens: 40, CacheWriteTokens: 30}
 		require.Equal(t, 40, details.CacheCreationTokensTotal())

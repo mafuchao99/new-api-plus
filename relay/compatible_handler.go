@@ -79,12 +79,16 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		if effectiveEffort == "" {
 			effectiveEffort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName)
 		}
-		useResponses, routeErr := shouldRouteChatToResponses(info, dto.HasChatToolDefinitions(request), effectiveEffort)
+		useResponses, routeErr := shouldRouteChatToResponses(c, info, dto.HasChatToolDefinitions(request), effectiveEffort)
 		if routeErr != nil {
 			return routeErr
 		}
 		if useResponses {
-			applySystemPromptIfNeeded(c, info, request)
+			// Codex adaptor injects ChannelSetting.SystemPrompt into `instructions`
+			// itself; avoid injecting it twice when routing Chat -> Codex Responses.
+			if info.ChannelType != constant.ChannelTypeCodex {
+				applySystemPromptIfNeeded(c, info, request)
+			}
 			usage, newApiErr := chatCompletionsViaResponses(c, info, adaptor, request)
 			if newApiErr != nil {
 				return newApiErr
@@ -180,6 +184,11 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
 			if err != nil {
 				return newAPIErrorFromParamOverride(err)
+			}
+			var overrideErr *types.NewAPIError
+			jsonData, overrideErr = finalizeGPT6ChatJSONAfterOverride(jsonData, info)
+			if overrideErr != nil {
+				return overrideErr
 			}
 		}
 

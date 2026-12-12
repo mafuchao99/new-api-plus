@@ -210,6 +210,78 @@ func TestConvertClaudeRequestToOpenAIGPT6Effort(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 		assert.True(t, types.IsSkipRetryError(apiErr))
 	})
+
+	t.Run("maps Claude tool_choice variants and disable_parallel_tool_use", func(t *testing.T) {
+		tests := []struct {
+			name            string
+			toolChoice      any
+			wantChoice      any
+			wantParallelNil bool
+			wantParallelVal bool
+		}{
+			{
+				name:            "auto",
+				toolChoice:      map[string]any{"type": "auto"},
+				wantChoice:      "auto",
+				wantParallelNil: true,
+			},
+			{
+				name:            "any maps to required",
+				toolChoice:      map[string]any{"type": "any"},
+				wantChoice:      "required",
+				wantParallelNil: true,
+			},
+			{
+				name:            "none",
+				toolChoice:      map[string]any{"type": "none"},
+				wantChoice:      "none",
+				wantParallelNil: true,
+			},
+			{
+				name: "forced specific tool with disable_parallel_tool_use",
+				toolChoice: map[string]any{
+					"type":                      "tool",
+					"name":                      "pong",
+					"disable_parallel_tool_use": true,
+				},
+				wantChoice: map[string]any{
+					"type":     "function",
+					"function": map[string]any{"name": "pong"},
+				},
+				wantParallelNil: false,
+				wantParallelVal: false,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				info := &relaycommon.RelayInfo{
+					OriginModelName: "gpt-6.3-astra",
+					ChannelMeta: &relaycommon.ChannelMeta{
+						ChannelType:       constant.ChannelTypeOpenAI,
+						UpstreamModelName: "gpt-6.3-astra",
+					},
+				}
+				claudeReq := &dto.ClaudeRequest{
+					Model:      "gpt-6.3-astra",
+					MaxTokens:  &maxTokens,
+					Tools:      []dto.Tool{{Name: "ping"}, {Name: "pong"}},
+					ToolChoice: tc.toolChoice,
+					Messages:   []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
+				}
+				converted, err := adaptor.ConvertClaudeRequest(c, info, claudeReq)
+				require.NoError(t, err)
+				out := converted.(*dto.GeneralOpenAIRequest)
+				assert.Equal(t, tc.wantChoice, out.ToolChoice)
+				if tc.wantParallelNil {
+					assert.Nil(t, out.ParallelTooCalls)
+				} else {
+					require.NotNil(t, out.ParallelTooCalls)
+					assert.Equal(t, tc.wantParallelVal, *out.ParallelTooCalls)
+				}
+			})
+		}
+	})
 }
 
 func TestConvertOpenAIResponsesRequestGPT6Compatibility(t *testing.T) {
@@ -366,5 +438,31 @@ func TestConvertOpenAIResponsesRequestGPT6Compatibility(t *testing.T) {
 		out := converted.(dto.OpenAIResponsesRequest)
 		assert.Equal(t, "gpt-5.1-codex-max", out.Model)
 		assert.Nil(t, out.Reasoning)
+	})
+
+	t.Run("underscore suffix GPT_6.3_ASTRA_MAX extracts max and GPT_6.3_ASTRA_NONE rejects with 400", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "GPT_6.3_ASTRA_MAX"},
+		}
+		converted, err := adaptor.ConvertOpenAIResponsesRequest(c, info, dto.OpenAIResponsesRequest{
+			Model: "GPT_6.3_ASTRA_MAX",
+		})
+		require.NoError(t, err)
+		out := converted.(dto.OpenAIResponsesRequest)
+		assert.Equal(t, "GPT_6.3_ASTRA", out.Model)
+		require.NotNil(t, out.Reasoning)
+		assert.Equal(t, "max", out.Reasoning.Effort)
+
+		infoNone := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "GPT_6.3_ASTRA_NONE"},
+		}
+		_, err = adaptor.ConvertOpenAIResponsesRequest(c, infoNone, dto.OpenAIResponsesRequest{
+			Model: "GPT_6.3_ASTRA_NONE",
+		})
+		require.Error(t, err)
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.True(t, types.IsSkipRetryError(apiErr))
 	})
 }

@@ -59,4 +59,143 @@ func TestChatCompletionsRequestToResponsesRequestGPT6Rules(t *testing.T) {
 		assert.Equal(t, "none", out.Reasoning.Effort)
 		assert.Empty(t, out.Reasoning.Summary)
 	})
+
+	t.Run("preserves strict true/false, service_tier, prompt_cache_key, retention, and safety_identifier", func(t *testing.T) {
+		strictTrue := true
+		strictFalse := false
+		out, err := ChatCompletionsRequestToResponsesRequest(&dto.GeneralOpenAIRequest{
+			Model: "gpt-6.3-astra",
+			Messages: []dto.Message{
+				{Role: "user", Content: "hi"},
+			},
+			Tools: []dto.ToolCallRequest{
+				{
+					Type: "function",
+					Function: dto.FunctionRequest{
+						Name:       "ping",
+						Strict:     &strictTrue,
+						Parameters: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+					},
+				},
+				{
+					Type: "function",
+					Function: dto.FunctionRequest{
+						Name:       "loose",
+						Strict:     &strictFalse,
+						Parameters: map[string]any{"type": "object"},
+					},
+				},
+				{
+					Type: "function",
+					Function: dto.FunctionRequest{
+						Name:       "default_strict",
+						Parameters: map[string]any{"type": "object"},
+					},
+				},
+			},
+			ServiceTier:          json.RawMessage(`"priority"`),
+			PromptCacheKey:       "key",
+			PromptCacheRetention: json.RawMessage(`"24h"`),
+			SafetyIdentifier:     json.RawMessage(`"user1"`),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "priority", out.ServiceTier)
+		assert.Equal(t, `"key"`, string(out.PromptCacheKey))
+		assert.Equal(t, `"24h"`, string(out.PromptCacheRetention))
+		assert.Equal(t, `"user1"`, string(out.SafetyIdentifier))
+
+		var tools []map[string]any
+		require.NoError(t, json.Unmarshal(out.Tools, &tools))
+		require.Len(t, tools, 3)
+		assert.Equal(t, true, tools[0]["strict"])
+		assert.Equal(t, false, tools[1]["strict"])
+		_, hasDefaultStrict := tools[2]["strict"]
+		assert.False(t, hasDefaultStrict)
+	})
+}
+
+func TestResponsesResponseToChatCompletionsMixedOutputAndCacheWriteUsage(t *testing.T) {
+	t.Run("preserves both text content and parallel tool_calls with finish_reason tool_calls", func(t *testing.T) {
+		resp := &dto.OpenAIResponsesResponse{
+			Model:     "gpt-6.3-astra",
+			CreatedAt: 1796947200,
+			Output: []dto.ResponsesOutput{
+				{
+					Type:    "message",
+					Role:    "assistant",
+					Content: []dto.ResponsesOutputContent{{Type: "output_text", Text: "calling ping"}},
+				},
+				{
+					Type:      "function_call",
+					ID:        "fc_1",
+					CallId:    "call_1",
+					Name:      "ping",
+					Arguments: json.RawMessage(`"{}"`),
+				},
+				{
+					Type:      "function_call",
+					ID:        "fc_2",
+					CallId:    "call_2",
+					Name:      "pong",
+					Arguments: json.RawMessage(`"{\"n\":2}"`),
+				},
+			},
+			Usage: &dto.Usage{
+				InputTokens:  100,
+				OutputTokens: 5,
+				TotalTokens:  105,
+				InputTokensDetails: &dto.InputTokenDetails{
+					CachedTokens:     4,
+					CacheWriteTokens: 40,
+				},
+			},
+		}
+
+		chatResp, usage, err := ResponsesResponseToChatCompletionsResponse(resp, "chatcmpl_1")
+		require.NoError(t, err)
+		require.Len(t, chatResp.Choices, 1)
+		choice := chatResp.Choices[0]
+		assert.Equal(t, "tool_calls", choice.FinishReason)
+		assert.Equal(t, "calling ping", choice.Message.StringContent())
+		toolCalls := choice.Message.ParseToolCalls()
+		require.Len(t, toolCalls, 2)
+		assert.Equal(t, "call_1", toolCalls[0].ID)
+		assert.Equal(t, "ping", toolCalls[0].Function.Name)
+		assert.Equal(t, "{}", toolCalls[0].Function.Arguments)
+		assert.Equal(t, "call_2", toolCalls[1].ID)
+		assert.Equal(t, "pong", toolCalls[1].Function.Name)
+		assert.Equal(t, `{"n":2}`, toolCalls[1].Function.Arguments)
+
+		assert.Equal(t, 4, usage.PromptTokensDetails.CachedTokens)
+		assert.Equal(t, 40, usage.PromptTokensDetails.CacheWriteTokens)
+		assert.Equal(t, 40, usage.PromptTokensDetails.CacheCreationTokensTotal())
+	})
+
+	t.Run("propagates legacy cached_creation_tokens and deduplicates with native cache_write_tokens", func(t *testing.T) {
+		resp := &dto.OpenAIResponsesResponse{
+			Model: "gpt-6.3-astra",
+			Output: []dto.ResponsesOutput{
+				{
+					Type:    "message",
+					Role:    "assistant",
+					Content: []dto.ResponsesOutputContent{{Type: "output_text", Text: "ok"}},
+				},
+			},
+			Usage: &dto.Usage{
+				InputTokens:  100,
+				OutputTokens: 5,
+				TotalTokens:  105,
+				InputTokensDetails: &dto.InputTokenDetails{
+					CachedTokens:         4,
+					CachedCreationTokens: 40,
+					CacheWriteTokens:     40,
+				},
+			},
+		}
+		_, usage, err := ResponsesResponseToChatCompletionsResponse(resp, "chatcmpl_2")
+		require.NoError(t, err)
+		assert.Equal(t, 40, usage.PromptTokensDetails.CachedCreationTokens)
+		assert.Equal(t, 40, usage.PromptTokensDetails.CacheWriteTokens)
+		assert.Equal(t, 40, usage.PromptTokensDetails.CacheCreationTokensTotal())
+	})
 }
