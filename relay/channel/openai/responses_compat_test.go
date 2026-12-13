@@ -55,6 +55,7 @@ func TestResponsesTerminalUsage(t *testing.T) {
 			{"top level", []string{`{"type":"response.done","usage":` + reportedUsage + `}`}},
 			{"partial", []string{`{"type":"response.done","response":{"usage":{"input_tokens":100}}}`, completedWithUsage}},
 			{"split details", []string{`{"type":"response.done","response":{"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":4}}}}`, `{"type":"response.completed","usage":{"output_tokens":5,"input_tokens_details":{"cache_write_tokens":40},"output_tokens_details":{"reasoning_tokens":3}}}`}},
+			{"counts then details", []string{`{"type":"response.done","response":{"usage":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":4}}}}`, `{"type":"response.completed","usage":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cache_write_tokens":40},"output_tokens_details":{"reasoning_tokens":3}}}`}},
 			{"nested wins", []string{`{"type":"response.done","response":{"usage":` + reportedUsage + `},"usage":{"input_tokens":999,"output_tokens":99}}`}},
 		} {
 			t.Run(string(format)+"/"+tc.name, func(t *testing.T) {
@@ -260,5 +261,56 @@ func TestResponsesRefusalAndOutputDetails(t *testing.T) {
 		if mixed {
 			assert.Contains(t, body, `"content":"notice"`)
 		}
+	}
+}
+
+func TestResponsesNonStreamFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tests := []struct {
+		name         string
+		body         string
+		wantMessage  string
+		checkCompact bool
+	}{
+		{
+			name:         "error without type on http 200",
+			body:         `{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"upstream failed"}}`,
+			wantMessage:  "upstream failed",
+			checkCompact: true,
+		},
+		{
+			name:        "failed status without error object",
+			body:        `{"id":"resp_2","status":"failed","output":[]}`,
+			wantMessage: "responses failed with status failed",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			formats := []types.RelayFormat{types.RelayFormatOpenAIResponses, types.RelayFormatOpenAI, types.RelayFormatClaude}
+			if tc.checkCompact {
+				formats = append(formats, types.RelayFormatOpenAIResponsesCompaction)
+			}
+			for _, format := range formats {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				info := &relaycommon.RelayInfo{RelayFormat: format, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"}}
+				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(tc.body))}
+				var apiErr *types.NewAPIError
+				switch format {
+				case types.RelayFormatOpenAIResponses:
+					_, apiErr = OaiResponsesHandler(c, info, resp)
+				case types.RelayFormatOpenAIResponsesCompaction:
+					_, apiErr = OaiResponsesCompactionHandler(c, resp)
+				default:
+					_, apiErr = OaiResponsesToChatHandler(c, info, resp)
+				}
+				require.NotNil(t, apiErr, "format=%s", format)
+				assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+				assert.Contains(t, apiErr.Error(), tc.wantMessage)
+				assert.Empty(t, rec.Body.String())
+			}
+		})
 	}
 }

@@ -53,3 +53,56 @@ func TestResponsesOutputUsagePrecedence(t *testing.T) {
 		assert.Equal(t, 105, got.TotalTokens)
 	}
 }
+
+func TestResponsesUsageMergeDetailsAfterCounts(t *testing.T) {
+	tests := []struct {
+		name           string
+		events         []string
+		wantPrompt     int
+		wantCompletion int
+		wantCached     int
+		wantCacheWrite int
+		wantReasoning  int
+	}{
+		{
+			name: "top level details supplement nested counts",
+			events: []string{
+				`{"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":4}}},"usage":{"input_tokens_details":{"cache_write_tokens":40},"output_tokens_details":{"reasoning_tokens":3}}}`,
+			},
+			wantPrompt: 100, wantCompletion: 5, wantCached: 4, wantCacheWrite: 40, wantReasoning: 3,
+		},
+		{
+			name: "follow up same counts fills missing details",
+			events: []string{
+				`{"type":"response.done","response":{"usage":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":4}}}}`,
+				`{"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cache_write_tokens":40},"output_tokens_details":{"reasoning_tokens":3}}}}`,
+			},
+			wantPrompt: 100, wantCompletion: 5, wantCached: 4, wantCacheWrite: 40, wantReasoning: 3,
+		},
+		{
+			name: "conflicting snapshot does not leak details",
+			events: []string{
+				`{"type":"response.done","response":{"usage":{"input_tokens":100,"output_tokens":5}}}`,
+				`{"type":"response.completed","response":{"usage":{"input_tokens":999,"output_tokens":99,"input_tokens_details":{"cached_tokens":4,"cache_write_tokens":40},"output_tokens_details":{"reasoning_tokens":3}}}}`,
+			},
+			wantPrompt: 100, wantCompletion: 5, wantCached: 0, wantCacheWrite: 0, wantReasoning: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var acc dto.ResponsesUsage
+			for _, raw := range tc.events {
+				var evt dto.ResponsesStreamResponse
+				require.NoError(t, common.UnmarshalJsonStr(raw, &evt))
+				acc.MergeEvent(&evt)
+			}
+			got := acc.ToUsage()
+			assert.Equal(t, tc.wantPrompt, got.PromptTokens)
+			assert.Equal(t, tc.wantCompletion, got.CompletionTokens)
+			assert.Equal(t, tc.wantCached, got.PromptTokensDetails.CachedTokens)
+			assert.Equal(t, tc.wantCacheWrite, got.PromptTokensDetails.CacheCreationTokensTotal())
+			assert.Equal(t, tc.wantReasoning, got.CompletionTokenDetails.ReasoningTokens)
+		})
+	}
+}

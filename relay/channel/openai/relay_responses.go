@@ -31,8 +31,8 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	if apiErr := responsesObjectError(&responsesResponse, resp.StatusCode); apiErr != nil {
+		return nil, apiErr
 	}
 
 	if responsesResponse.HasImageGenerationCall() {
@@ -59,6 +59,23 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		buildToolinfo.CallCount++
 	}
 	return usage, nil
+}
+
+func responsesObjectError(respObj *dto.OpenAIResponsesResponse, statusCode int) *types.NewAPIError {
+	if respObj == nil {
+		return nil
+	}
+	errStatus := statusCode
+	if errStatus == 0 || (errStatus >= http.StatusOK && errStatus < http.StatusMultipleChoices) {
+		errStatus = http.StatusBadGateway
+	}
+	if oaiError := respObj.GetOpenAIError(); oaiError != nil && (oaiError.Type != "" || oaiError.Message != "" || oaiError.Code != nil) {
+		return types.WithOpenAIError(*oaiError, errStatus)
+	}
+	if common.JsonRawMessageToString(respObj.Status) == "failed" {
+		return types.NewOpenAIError(fmt.Errorf("responses failed with status failed"), types.ErrorCodeBadResponse, errStatus)
+	}
+	return nil
 }
 
 // A response.done alias can carry a failed response even on an HTTP 200 stream.

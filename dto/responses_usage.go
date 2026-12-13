@@ -35,12 +35,24 @@ type ResponsesInputDetails struct {
 // merge fills gaps without counting duplicate terminal events twice.
 // Within a frame the caller supplies response.usage before event.usage.
 func (u *ResponsesUsage) merge(next *ResponsesUsage) {
-	if next == nil || (u.InputTokens != nil && u.OutputTokens != nil) {
+	if next == nil {
 		return
 	}
-	u.InputTokens = cmp.Or(u.InputTokens, next.InputTokens, next.PromptTokens)
-	u.OutputTokens = cmp.Or(u.OutputTokens, next.OutputTokens, next.CompletionTokens)
-	u.TotalTokens = cmp.Or(u.TotalTokens, next.TotalTokens)
+	nextInput := cmp.Or(next.InputTokens, next.PromptTokens)
+	nextOutput := cmp.Or(next.OutputTokens, next.CompletionTokens)
+	if u.InputTokens != nil && u.OutputTokens != nil {
+		// Reject conflicting snapshots from duplicate terminal events, while
+		// still letting same-count or detail-only objects fill missing breakdowns.
+		if (nextInput != nil && *nextInput != *u.InputTokens) ||
+			(nextOutput != nil && *nextOutput != *u.OutputTokens) ||
+			(u.TotalTokens != nil && next.TotalTokens != nil && *next.TotalTokens != *u.TotalTokens) {
+			return
+		}
+	} else {
+		u.InputTokens = cmp.Or(u.InputTokens, nextInput)
+		u.OutputTokens = cmp.Or(u.OutputTokens, nextOutput)
+		u.TotalTokens = cmp.Or(u.TotalTokens, next.TotalTokens)
+	}
 	u.CacheCreationInputTokens = cmp.Or(u.CacheCreationInputTokens, next.CacheCreationInputTokens, next.CacheWriteInputTokens, next.CacheCreationTokens, next.CacheWriteTokens)
 	u.OutputTokensDetails = cmp.Or(u.OutputTokensDetails, next.OutputTokensDetails, next.CompletionTokensDetails)
 	d := cmp.Or(next.InputTokensDetails, next.PromptTokensDetails)

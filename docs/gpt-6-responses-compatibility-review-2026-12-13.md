@@ -1278,3 +1278,12 @@ Chat 流式和非流式均保留总量 105、输出 5、缓存写入 40，但 `c
 | `go test -race` 定向检查 `relay/channel/openai`、`relay`、`relay/helper`、`service`、`dto` | 通过，覆盖流式扫描、参数覆盖、用量、工具和拒绝消息。环境缺少 GCC，使用临时 Zig C 编译器及外部链接，未改变项目依赖 |
 | `go vet ./...` | 未通过。未改动的 `common/custom-event.go` 有锁值复制告警，`common/email_test.go` 有 IPv6 地址格式告警，部分其他渠道适配器存在不可达代码 |
 | `git diff --check` | 通过 |
+
+### 第四轮复审后边界补强（16f63c245 之后）
+
+在 `16f63c245` 复审时补充修复了两处低概率边界一致性问题：
+
+- **用量明细补全边界**（[dto/responses_usage.go](../dto/responses_usage.go)）：此前 `ResponsesUsage.merge` 在 `input_tokens` 与 `output_tokens` 均非空时直接返回，若同帧顶层 `event.usage` 或后续终止帧仅补充缺失的 `input_tokens_details` / `output_tokens_details` / 缓存写入别名，会被提前跳过。现改为在输入、输出与总量不冲突时允许补全缺失明细，仍拒绝计数冲突的重复终止帧，防止不同快照串数或破坏显式零值语义。
+- **非流式 HTTP 200 失败体检测统一**（[relay/channel/openai/relay_responses.go](../relay/channel/openai/relay_responses.go)、[relay/channel/openai/chat_via_responses.go](../relay/channel/openai/chat_via_responses.go)、[relay/channel/openai/relay_responses_compact.go](../relay/channel/openai/relay_responses_compact.go)）：与流式 `responsesStreamError` 对齐，非流式原生 Responses、Chat/Messages 回转与 Compact 均同时检查 `status="failed"` 以及 `error.type` / `error.message` / `error.code`；上游以 HTTP 2xx 携带失败体时统一映射为 HTTP 502，不再误返回 200 成功体。
+
+新增回归用例位于 [dto/openai_response_cache_test.go](../dto/openai_response_cache_test.go)（`TestResponsesUsageMergeDetailsAfterCounts`）与 [relay/channel/openai/responses_compat_test.go](../relay/channel/openai/responses_compat_test.go)（`TestResponsesTerminalUsage` 新增 `counts then details`、新增 `TestResponsesNonStreamFailure`），已通过 `go vet ./dto ./relay/channel/openai`、`go test -count=1 ./dto ./relay/channel/openai ./relay ./service ./controller`、`go build ./...` 与 `git diff --check`。
