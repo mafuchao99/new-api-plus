@@ -330,7 +330,10 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 			request.Model = originModel
 		}
 
-		if isGPT6Model {
+		// The Chat and Messages handlers finalize the overridden JSON before
+		// routing. Keep sampling fields until the effective effort is known.
+		deferGPT6 := len(info.ParamOverride) > 0 && (info.RelayFormat == types.RelayFormatOpenAI || info.RelayFormat == types.RelayFormatClaude)
+		if isGPT6Model && !deferGPT6 {
 			if err := dto.ValidateGPT6ReasoningEffort(info.UpstreamModelName, request.ReasoningEffort); err != nil {
 				return nil, err
 			}
@@ -342,7 +345,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 
 		// gpt-5/gpt-6系列模型适配 归零不再支持的参数
 		// gpt-6 在显式 reasoning_effort="none"（如 6.0 Sol/Luna、6.1 Terra）时保留采样参数
-		if isGPT5Model || (isGPT6Model && !strings.EqualFold(strings.TrimSpace(request.ReasoningEffort), "none")) {
+		if isGPT5Model || (isGPT6Model && !deferGPT6 && !strings.EqualFold(strings.TrimSpace(request.ReasoningEffort), "none")) {
 			request.Temperature = nil
 			request.TopP = nil
 			request.LogProbs = nil
@@ -616,7 +619,9 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	}
 
 	rawEffort, logEffort := dto.ResolveResponsesEffectiveReasoningEffort(&request)
-	if dto.IsOpenAIGPT6Model(request.Model) {
+	pendingOverride := info != nil && info.ChannelMeta != nil && len(info.ParamOverride) > 0 &&
+		(info.RelayFormat == types.RelayFormatOpenAIResponses || info.RelayFormat == types.RelayFormatOpenAIResponsesCompaction || info.ChannelType == constant.ChannelTypeAdvancedCustom)
+	if dto.IsOpenAIGPT6Model(request.Model) && !pendingOverride {
 		if request.Reasoning != nil {
 			if err := dto.ValidateGPT6ReasoningEffort(request.Model, request.Reasoning.Effort); err != nil {
 				return nil, err

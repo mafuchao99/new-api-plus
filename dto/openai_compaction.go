@@ -11,7 +11,7 @@ type OpenAIResponsesCompactionResponse struct {
 	Object    string          `json:"object"`
 	CreatedAt int             `json:"created_at"`
 	Output    json.RawMessage `json:"output"`
-	Usage     *Usage          `json:"usage"`
+	Usage     *ResponsesUsage `json:"usage"`
 	Error     any             `json:"error,omitempty"`
 }
 

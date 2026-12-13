@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -17,26 +18,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
-
-func responsesStreamIndexKey(itemID string, idx *int) string {
-	if itemID == "" {
-		return ""
-	}
-	if idx == nil {
-		return itemID
-	}
-	return fmt.Sprintf("%s:%d", itemID, *idx)
-}
-
-func stringDeltaFromPrefix(prev string, next string) string {
-	if next == "" {
-		return ""
-	}
-	if prev != "" && strings.HasPrefix(next, prev) {
-		return next[len(prev):]
-	}
-	return next
-}
 
 func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
@@ -65,8 +46,11 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
-	if usage == nil || usage.TotalTokens == 0 {
+	if !responsesResp.Usage.HasCounts() {
 		text := service.ExtractOutputTextFromResponses(&responsesResp)
+		if refusal := chatResp.Choices[0].Message.Refusal; refusal != nil {
+			text += *refusal
+		}
 		usage = service.ResponseText2Usage(c, text, info.UpstreamModelName, info.GetEstimatePromptTokens())
 		chatResp.Usage = *usage
 	}
@@ -102,13 +86,12 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	model := info.UpstreamModelName
 
 	var (
-		usage       = &dto.Usage{}
-		outputText  strings.Builder
-		usageText   strings.Builder
-		sentStart   bool
-		sentStop    bool
-		sawToolCall bool
-		streamErr   *types.NewAPIError
+		counts       dto.ResponsesUsage
+		finishReason string
+		usageText    strings.Builder
+		sentStart    bool
+		sawToolCall  bool
+		streamErr    *types.NewAPIError
 	)
 
 	toolCallIndexByID := make(map[string]int)
@@ -118,7 +101,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	toolCallCanonicalIDByItemID := make(map[string]string)
 	hasSentReasoningSummary := false
 	needsReasoningSummarySeparator := false
-	//reasoningSummaryTextByKey := make(map[string]string)
+	toolCallIDByOutputIndex := make(map[int]string)
 
 	if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo == nil {
 		info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
@@ -158,36 +141,6 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		sentStart = true
 		return true
 	}
-
-	//sendReasoningDelta := func(delta string) bool {
-	//	if delta == "" {
-	//		return true
-	//	}
-	//	if !sendStartIfNeeded() {
-	//		return false
-	//	}
-	//
-	//	usageText.WriteString(delta)
-	//	chunk := &dto.ChatCompletionsStreamResponse{
-	//		Id:      responseId,
-	//		Object:  "chat.completion.chunk",
-	//		Created: createAt,
-	//		Model:   model,
-	//		Choices: []dto.ChatCompletionsStreamResponseChoice{
-	//			{
-	//				Index: 0,
-	//				Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
-	//					ReasoningContent: &delta,
-	//				},
-	//			},
-	//		},
-	//	}
-	//	if err := helper.ObjectData(c, chunk); err != nil {
-	//		streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-	//		return false
-	//	}
-	//	return true
-	//}
 
 	sendReasoningSummaryDelta := func(delta string) bool {
 		if delta == "" {
@@ -305,6 +258,16 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
+		if streamErr = responsesStreamError(&streamResp); streamErr != nil {
+			counts.MergeEvent(&streamResp)
+			sr.Stop(streamErr)
+			return
+		}
+		// After the first terminal event only missing usage may still arrive.
+		if finishReason != "" {
+			counts.MergeEvent(&streamResp)
+			return
+		}
 		switch streamResp.Type {
 		case "response.created":
 			if streamResp.Response != nil {
@@ -315,14 +278,6 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 					createAt = int64(streamResp.Response.CreatedAt)
 				}
 			}
-
-		//case "response.reasoning_text.delta":
-		//if !sendReasoningDelta(streamResp.Delta) {
-		//	sr.Stop(streamErr)
-		//	return
-		//}
-
-		//case "response.reasoning_text.done":
 
 		case "response.reasoning_summary_text.delta":
 			if !sendReasoningSummaryDelta(streamResp.Delta) {
@@ -335,52 +290,26 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				needsReasoningSummarySeparator = true
 			}
 
-		//case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
-		//	key := responsesStreamIndexKey(strings.TrimSpace(streamResp.ItemID), streamResp.SummaryIndex)
-		//	if key == "" || streamResp.Part == nil {
-		//		break
-		//	}
-		//	// Only handle summary text parts, ignore other part types.
-		//	if streamResp.Part.Type != "" && streamResp.Part.Type != "summary_text" {
-		//		break
-		//	}
-		//	prev := reasoningSummaryTextByKey[key]
-		//	next := streamResp.Part.Text
-		//	delta := stringDeltaFromPrefix(prev, next)
-		//	reasoningSummaryTextByKey[key] = next
-		//	if !sendReasoningSummaryDelta(delta) {
-		//		sr.Stop(streamErr)
-		//		return
-		//	}
-
-		case "response.output_text.delta":
+		case "response.output_text.delta", "response.refusal.delta":
+			if streamResp.Delta == "" {
+				return
+			}
 			if !sendStartIfNeeded() {
 				sr.Stop(streamErr)
 				return
 			}
-
-			if streamResp.Delta != "" {
-				outputText.WriteString(streamResp.Delta)
-				usageText.WriteString(streamResp.Delta)
-				delta := streamResp.Delta
-				chunk := &dto.ChatCompletionsStreamResponse{
-					Id:      responseId,
-					Object:  "chat.completion.chunk",
-					Created: createAt,
-					Model:   model,
-					Choices: []dto.ChatCompletionsStreamResponseChoice{
-						{
-							Index: 0,
-							Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
-								Content: &delta,
-							},
-						},
-					},
-				}
-				if !sendChatChunk(chunk) {
-					sr.Stop(streamErr)
-					return
-				}
+			usageText.WriteString(streamResp.Delta)
+			delta := dto.ChatCompletionsStreamResponseChoiceDelta{}
+			if streamResp.Type == "response.refusal.delta" && info.RelayFormat == types.RelayFormatOpenAI {
+				delta.Refusal = &streamResp.Delta
+			} else {
+				delta.Content = &streamResp.Delta
+			}
+			if !sendChatChunk(&dto.ChatCompletionsStreamResponse{
+				Id: responseId, Object: "chat.completion.chunk", Created: createAt, Model: model,
+				Choices: []dto.ChatCompletionsStreamResponseChoice{{Index: 0, Delta: delta}},
+			}) {
+				sr.Stop(streamErr)
 			}
 
 		case "response.output_item.added", "response.output_item.done":
@@ -394,7 +323,16 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			itemID := strings.TrimSpace(streamResp.Item.ID)
 			callID := strings.TrimSpace(streamResp.Item.CallId)
 			if callID == "" {
+				callID = toolCallCanonicalIDByItemID[itemID]
+			}
+			if callID == "" && streamResp.OutputIndex != nil {
+				callID = toolCallIDByOutputIndex[*streamResp.OutputIndex]
+			}
+			if callID == "" {
 				callID = itemID
+			}
+			if streamResp.OutputIndex != nil && callID != "" {
+				toolCallIDByOutputIndex[*streamResp.OutputIndex] = callID
 			}
 			if itemID != "" && callID != "" {
 				toolCallCanonicalIDByItemID[itemID] = callID
@@ -407,12 +345,8 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			newArgs := streamResp.Item.ArgumentsString()
 			prevArgs := toolCallArgsByID[callID]
 			argsDelta := ""
-			if newArgs != "" {
-				if strings.HasPrefix(newArgs, prevArgs) {
-					argsDelta = newArgs[len(prevArgs):]
-				} else {
-					argsDelta = newArgs
-				}
+			if newArgs != "" && strings.HasPrefix(newArgs, prevArgs) {
+				argsDelta = newArgs[len(prevArgs):]
 				toolCallArgsByID[callID] = newArgs
 			}
 
@@ -424,24 +358,37 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				return
 			}
 
-		case "response.function_call_arguments.delta":
+		case "response.function_call_arguments.delta", "response.function_call_arguments.done":
 			itemID := strings.TrimSpace(streamResp.ItemID)
 			callID := toolCallCanonicalIDByItemID[itemID]
+			if callID == "" && streamResp.OutputIndex != nil {
+				callID = toolCallIDByOutputIndex[*streamResp.OutputIndex]
+			}
 			if callID == "" {
 				callID = itemID
 			}
 			if callID == "" {
-				break
-			}
-			toolCallArgsByID[callID] += streamResp.Delta
-			if !sendToolCallDelta(callID, "", streamResp.Delta) {
-				sr.Stop(streamErr)
 				return
 			}
-
-		case "response.function_call_arguments.done":
+			delta := streamResp.Delta
+			if streamResp.Type == "response.function_call_arguments.done" {
+				full := dto.ResponsesArgumentsString(streamResp.Arguments)
+				prev := toolCallArgsByID[callID]
+				if !strings.HasPrefix(full, prev) {
+					return
+				}
+				delta = full[len(prev):]
+			}
+			if delta == "" {
+				return
+			}
+			toolCallArgsByID[callID] += delta
+			if !sendToolCallDelta(callID, "", delta) {
+				sr.Stop(streamErr)
+			}
 
 		case "response.completed", "response.incomplete", "response.done":
+			counts.MergeEvent(&streamResp)
 			if streamResp.Response != nil {
 				if streamResp.Response.Model != "" {
 					model = streamResp.Response.Model
@@ -449,107 +396,43 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				if streamResp.Response.CreatedAt != 0 {
 					createAt = int64(streamResp.Response.CreatedAt)
 				}
-				if streamResp.Response.Usage != nil && !sentStop {
-					if streamResp.Response.Usage.InputTokens != 0 {
-						usage.PromptTokens = streamResp.Response.Usage.InputTokens
-						usage.InputTokens = streamResp.Response.Usage.InputTokens
-					}
-					if streamResp.Response.Usage.OutputTokens != 0 {
-						usage.CompletionTokens = streamResp.Response.Usage.OutputTokens
-						usage.OutputTokens = streamResp.Response.Usage.OutputTokens
-					}
-					if streamResp.Response.Usage.TotalTokens != 0 {
-						usage.TotalTokens = streamResp.Response.Usage.TotalTokens
-					} else {
-						usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-					}
-					if streamResp.Response.Usage.InputTokensDetails != nil {
-						usage.PromptTokensDetails.CachedTokens = streamResp.Response.Usage.InputTokensDetails.CachedTokens
-						usage.PromptTokensDetails.CachedCreationTokens = streamResp.Response.Usage.InputTokensDetails.CachedCreationTokens
-						usage.PromptTokensDetails.CacheWriteTokens = streamResp.Response.Usage.InputTokensDetails.CacheWriteTokens
-						usage.PromptTokensDetails.ImageTokens = streamResp.Response.Usage.InputTokensDetails.ImageTokens
-						usage.PromptTokensDetails.AudioTokens = streamResp.Response.Usage.InputTokensDetails.AudioTokens
-					}
-					if streamResp.Response.Usage.CompletionTokenDetails.ReasoningTokens != 0 {
-						usage.CompletionTokenDetails.ReasoningTokens = streamResp.Response.Usage.CompletionTokenDetails.ReasoningTokens
-					}
-				}
 			}
-
-			if !sendStartIfNeeded() {
-				sr.Stop(streamErr)
-				return
-			}
-			if !sentStop {
-				if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo != nil {
-					info.ClaudeConvertInfo.Usage = usage
-				}
-				finishReason := "stop"
-				switch streamResp.Response.IncompleteReason() {
-				case "max_output_tokens":
-					finishReason = "length"
-				case "content_filter":
-					finishReason = "content_filter"
-				default:
-					if sawToolCall {
-						finishReason = "tool_calls"
-					}
-				}
-				stop := helper.GenerateStopResponse(responseId, createAt, model, finishReason)
-				if info.RelayFormat == types.RelayFormatClaude {
-					stop.Usage = usage
-				}
-				if !sendChatChunk(stop) {
-					sr.Stop(streamErr)
-					return
-				}
-				sentStop = true
-			}
-
-		case "response.error", "response.failed":
-			if streamResp.Response != nil {
-				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
-					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
-					sr.Stop(streamErr)
-					return
-				}
-			}
-			streamErr = types.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResp.Type), types.ErrorCodeBadResponse, http.StatusInternalServerError)
-			sr.Stop(streamErr)
-			return
-
-		default:
+			finishReason = streamResp.Response.ChatFinishReason(sawToolCall)
 		}
 	})
 
 	if streamErr != nil {
-		return nil, streamErr
+		if c.Writer.Written() {
+			types.ErrOptionWithSkipRetry()(streamErr)
+			if info.RelayFormat == types.RelayFormatClaude {
+				_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: streamErr.ToClaudeError()})
+			} else {
+				_ = helper.ObjectData(c, gin.H{"error": streamErr.ToOpenAIError()})
+			}
+			common.SetContextKey(c, constant.ContextKeyStreamErrorSent, true)
+		}
+		return counts.ToUsage(), streamErr
 	}
 
-	if usage.TotalTokens == 0 {
+	usage := counts.ToUsage()
+	if !counts.HasCounts() {
 		usage = service.ResponseText2Usage(c, usageText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 	}
-
-	if !sentStart {
-		if !sendChatChunk(helper.GenerateStartEmptyResponse(responseId, createAt, model, nil)) {
-			return nil, streamErr
-		}
+	if !sendStartIfNeeded() {
+		return nil, streamErr
 	}
-	if !sentStop {
-		if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo != nil {
-			info.ClaudeConvertInfo.Usage = usage
-		}
-		finishReason := "stop"
+	if finishReason == "" {
+		finishReason = "stop"
 		if sawToolCall {
 			finishReason = "tool_calls"
 		}
-		stop := helper.GenerateStopResponse(responseId, createAt, model, finishReason)
-		if info.RelayFormat == types.RelayFormatClaude {
-			stop.Usage = usage
-		}
-		if !sendChatChunk(stop) {
-			return nil, streamErr
-		}
+	}
+	stop := helper.GenerateStopResponse(responseId, createAt, model, finishReason)
+	if info.RelayFormat == types.RelayFormatClaude {
+		stop.Usage = usage
+	}
+	if !sendChatChunk(stop) {
+		return nil, streamErr
 	}
 	if info.RelayFormat == types.RelayFormatOpenAI && info.ShouldIncludeUsage && usage != nil {
 		if err := helper.ObjectData(c, helper.GenerateFinalUsageResponse(responseId, createAt, model, *usage)); err != nil {

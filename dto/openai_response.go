@@ -87,6 +87,7 @@ type ChatCompletionsStreamResponseChoice struct {
 }
 
 type ChatCompletionsStreamResponseChoiceDelta struct {
+	Refusal          *string            `json:"refusal,omitempty"`
 	Content          *string            `json:"content,omitempty"`
 	ReasoningContent *string            `json:"reasoning_content,omitempty"`
 	Reasoning        *string            `json:"reasoning,omitempty"`
@@ -308,7 +309,7 @@ type OpenAIResponsesResponse struct {
 	Tools              []map[string]any   `json:"tools"`
 	TopP               float64            `json:"top_p"`
 	Truncation         json.RawMessage    `json:"truncation"`
-	Usage              *Usage             `json:"usage"`
+	Usage              *ResponsesUsage    `json:"usage"`
 	User               json.RawMessage    `json:"user"`
 	Metadata           json.RawMessage    `json:"metadata"`
 }
@@ -369,6 +370,19 @@ func (o *OpenAIResponsesResponse) IncompleteReason() string {
 	return strings.TrimSpace(o.IncompleteDetails.Reasoning)
 }
 
+func (o *OpenAIResponsesResponse) ChatFinishReason(hasTools bool) string {
+	switch o.IncompleteReason() {
+	case "max_output_tokens":
+		return "length"
+	case "content_filter":
+		return "content_filter"
+	}
+	if hasTools {
+		return "tool_calls"
+	}
+	return "stop"
+}
+
 type ResponsesOutput struct {
 	Type      string                   `json:"type"`
 	ID        string                   `json:"id"`
@@ -396,6 +410,7 @@ func ResponsesArgumentsString(arguments json.RawMessage) string {
 }
 
 type ResponsesOutputContent struct {
+	Refusal     string        `json:"refusal,omitempty"`
 	Type        string        `json:"type"`
 	Text        string        `json:"text"`
 	Annotations []interface{} `json:"annotations"`
@@ -423,10 +438,13 @@ const (
 
 // ResponsesStreamResponse 用于处理 /v1/responses 流式响应
 type ResponsesStreamResponse struct {
-	Type     string                   `json:"type"`
-	Response *OpenAIResponsesResponse `json:"response,omitempty"`
-	Delta    string                   `json:"delta,omitempty"`
-	Item     *ResponsesOutput         `json:"item,omitempty"`
+	Usage     *ResponsesUsage          `json:"usage,omitempty"`
+	Arguments json.RawMessage          `json:"arguments,omitempty"`
+	Error     any                      `json:"error,omitempty"`
+	Type      string                   `json:"type"`
+	Response  *OpenAIResponsesResponse `json:"response,omitempty"`
+	Delta     string                   `json:"delta,omitempty"`
+	Item      *ResponsesOutput         `json:"item,omitempty"`
 	// - response.function_call_arguments.delta
 	// - response.function_call_arguments.done
 	OutputIndex  *int                           `json:"output_index,omitempty"`

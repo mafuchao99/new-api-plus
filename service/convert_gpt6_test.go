@@ -1,9 +1,9 @@
 package service
 
 import (
-	"encoding/json"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -49,7 +49,7 @@ func TestClaudeToOpenAIMultiTurnMixedTextAndToolUse(t *testing.T) {
 	require.NoError(t, err)
 
 	var inputItems []map[string]any
-	require.NoError(t, json.Unmarshal(respReq.Input, &inputItems))
+	require.NoError(t, common.Unmarshal(respReq.Input, &inputItems))
 	require.Len(t, inputItems, 4)
 
 	assert.Equal(t, "user", inputItems[0]["role"])
@@ -70,11 +70,11 @@ func TestClaudeToOpenAIMultiTurnMixedTextAndToolUse(t *testing.T) {
 
 func TestBuildClaudeUsageFromOpenAIUsageUsesCacheCreationTotal(t *testing.T) {
 	tests := []struct {
-		name             string
-		details          dto.InputTokenDetails
-		wantCacheCreate  int
-		wantCacheRead    int
-		wantEphemeral5m  int
+		name            string
+		details         dto.InputTokenDetails
+		wantCacheCreate int
+		wantCacheRead   int
+		wantEphemeral5m int
 	}{
 		{
 			name:            "native cache_write_tokens only",
@@ -114,7 +114,7 @@ func TestBuildClaudeUsageFromOpenAIUsageUsesCacheCreationTotal(t *testing.T) {
 				PromptTokensDetails: tc.details,
 			})
 			require.NotNil(t, got)
-			assert.Equal(t, 100, got.InputTokens)
+			assert.Equal(t, 100-tc.wantCacheRead-tc.wantCacheCreate, got.InputTokens)
 			assert.Equal(t, 5, got.OutputTokens)
 			assert.Equal(t, tc.wantCacheRead, got.CacheReadInputTokens)
 			assert.Equal(t, tc.wantCacheCreate, got.CacheCreationInputTokens)
@@ -124,6 +124,27 @@ func TestBuildClaudeUsageFromOpenAIUsageUsesCacheCreationTotal(t *testing.T) {
 			} else {
 				assert.Nil(t, got.CacheCreation)
 			}
+		})
+	}
+}
+
+func TestMessagesInputAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		name, semantic    string
+		read, write, want int
+	}{
+		{"no cache", "", 0, 0, 100},
+		{"write only", "openai", 0, 40, 60},
+		{"overlap", "openai", 80, 40, 0},
+		{"already split", "anthropic", 4, 40, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := dto.Usage{PromptTokens: 100, UsageSemantic: tc.semantic, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: tc.read, CacheWriteTokens: tc.write}}
+			before := usage
+			got := buildClaudeUsageFromOpenAIUsage(&usage)
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want, got.InputTokens)
+			assert.Equal(t, before, usage)
 		})
 	}
 }

@@ -31,6 +31,25 @@ func TestOpenAIUsageParsesNativeCacheWriteTokens(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, response.Usage)
 		require.NotNil(t, response.Usage.InputTokensDetails)
-		assert.Equal(t, 1470, response.Usage.InputTokensDetails.CacheWriteTokens)
+		require.NotNil(t, response.Usage.InputTokensDetails.CacheWriteTokens)
+		assert.Equal(t, 1470, *response.Usage.InputTokensDetails.CacheWriteTokens)
 	})
+}
+
+func TestResponsesOutputUsagePrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		details string
+		want    int
+	}{
+		{`"completion_tokens_details":{"reasoning_tokens":2}`, 2},
+		{`"completion_tokens_details":{"reasoning_tokens":2},"output_tokens_details":{"reasoning_tokens":3}`, 3},
+		{`"completion_tokens_details":{"reasoning_tokens":2},"output_tokens_details":{"reasoning_tokens":0}`, 0},
+		{`"total_tokens":105`, 0},
+	} {
+		var wire dto.ResponsesUsage
+		require.NoError(t, common.UnmarshalJsonStr(`{"input_tokens":100,"output_tokens":5,`+tc.details+`}`, &wire))
+		got := wire.ToUsage()
+		assert.Equal(t, tc.want, got.CompletionTokenDetails.ReasoningTokens)
+		assert.Equal(t, 105, got.TotalTokens)
+	}
 }

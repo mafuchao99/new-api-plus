@@ -41,8 +41,8 @@ type ClaudeConvertInfo struct {
 	FinishReason     string
 	Done             bool
 
-	ToolCallBaseIndex      int
-	ToolCallMaxIndexOffset int
+	// OpenAI tool index to Claude block index for the current group.
+	ToolBlocks map[int]int
 }
 
 type RerankerInfo struct {

@@ -14,38 +14,20 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 
 	text := ExtractOutputTextFromResponses(resp)
 
-	usage := &dto.Usage{}
-	if resp.Usage != nil {
-		if resp.Usage.InputTokens != 0 {
-			usage.PromptTokens = resp.Usage.InputTokens
-			usage.InputTokens = resp.Usage.InputTokens
-		}
-		if resp.Usage.OutputTokens != 0 {
-			usage.CompletionTokens = resp.Usage.OutputTokens
-			usage.OutputTokens = resp.Usage.OutputTokens
-		}
-		if resp.Usage.TotalTokens != 0 {
-			usage.TotalTokens = resp.Usage.TotalTokens
-		} else {
-			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-		}
-		if resp.Usage.InputTokensDetails != nil {
-			usage.PromptTokensDetails.CachedTokens = resp.Usage.InputTokensDetails.CachedTokens
-			usage.PromptTokensDetails.CachedCreationTokens = resp.Usage.InputTokensDetails.CachedCreationTokens
-			usage.PromptTokensDetails.CacheWriteTokens = resp.Usage.InputTokensDetails.CacheWriteTokens
-			usage.PromptTokensDetails.ImageTokens = resp.Usage.InputTokensDetails.ImageTokens
-			usage.PromptTokensDetails.AudioTokens = resp.Usage.InputTokensDetails.AudioTokens
-		}
-		if resp.Usage.CompletionTokenDetails.ReasoningTokens != 0 {
-			usage.CompletionTokenDetails.ReasoningTokens = resp.Usage.CompletionTokenDetails.ReasoningTokens
-		}
-	}
-
+	usage := resp.Usage.ToUsage()
 	created := resp.CreatedAt
 
+	var refusal strings.Builder
 	var toolCalls []dto.ToolCallResponse
 	if len(resp.Output) > 0 {
 		for _, out := range resp.Output {
+			if out.Type == "message" && (out.Role == "" || out.Role == "assistant") {
+				for _, part := range out.Content {
+					if part.Type == "refusal" {
+						refusal.WriteString(part.Refusal)
+					}
+				}
+			}
 			if out.Type != "function_call" {
 				continue
 			}
@@ -68,21 +50,15 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 		}
 	}
 
-	finishReason := "stop"
-	switch resp.IncompleteReason() {
-	case "max_output_tokens":
-		finishReason = "length"
-	case "content_filter":
-		finishReason = "content_filter"
-	default:
-		if len(toolCalls) > 0 {
-			finishReason = "tool_calls"
-		}
-	}
+	finishReason := resp.ChatFinishReason(len(toolCalls) > 0)
 
 	msg := dto.Message{
 		Role:    "assistant",
 		Content: text,
+	}
+	if refusal.Len() > 0 {
+		text := refusal.String()
+		msg.Refusal = &text
 	}
 	if len(toolCalls) > 0 {
 		msg.SetToolCalls(toolCalls)

@@ -16,7 +16,6 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
-	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/samber/lo"
 
@@ -74,29 +73,8 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	passThroughGlobal := model_setting.GetGlobalSettings().PassThroughRequestEnabled
 	if info.RelayMode == relayconstant.RelayModeChatCompletions &&
 		!passThroughGlobal &&
-		!info.ChannelSetting.PassThroughBodyEnabled {
-		routeModel := info.UpstreamModelName
-		hasTools := dto.HasChatToolDefinitions(request)
-		effectiveEffort := strings.TrimSpace(request.ReasoningEffort)
-		if effectiveEffort == "" {
-			effectiveEffort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(routeModel)
-		}
-		if len(info.ParamOverride) > 0 && !advancedCustomHandlesChatToResponses(c, info) {
-			var previewErr *types.NewAPIError
-			routeModel, hasTools, effectiveEffort, previewErr = previewChatRoutingAfterOverride(info, request)
-			if previewErr != nil {
-				return previewErr
-			}
-		}
-		routeInfo := info
-		if routeModel != "" && routeModel != info.UpstreamModelName && info.ChannelMeta != nil {
-			metaCopy := *info.ChannelMeta
-			metaCopy.UpstreamModelName = routeModel
-			infoCopy := *info
-			infoCopy.ChannelMeta = &metaCopy
-			routeInfo = &infoCopy
-		}
-		useResponses, routeErr := shouldRouteChatToResponses(c, routeInfo, hasTools, effectiveEffort)
+		!info.ChannelSetting.PassThroughBodyEnabled && !routeAfterChatOverride(info) {
+		useResponses, routeErr := routeChatRequest(c, info, request)
 		if routeErr != nil {
 			return routeErr
 		}
@@ -111,14 +89,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				return newApiErr
 			}
 
-			var containAudioTokens = usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0
-			var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-
-			if containAudioTokens && containsAudioRatios {
-				service.PostAudioConsumeQuota(c, info, usage, "")
-			} else {
-				service.PostTextConsumeQuota(c, info, usage, nil)
-			}
+			consumeChatViaResponses(c, info, usage)
 			return nil
 		}
 	}
@@ -148,46 +119,8 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
 
-		if info.ChannelSetting.SystemPrompt != "" {
-			// 如果有系统提示，则将其添加到请求中
-			request, ok := convertedRequest.(*dto.GeneralOpenAIRequest)
-			if ok {
-				containSystemPrompt := false
-				for _, message := range request.Messages {
-					if message.Role == request.GetSystemRoleName() {
-						containSystemPrompt = true
-						break
-					}
-				}
-				if !containSystemPrompt {
-					// 如果没有系统提示，则添加系统提示
-					systemMessage := dto.Message{
-						Role:    request.GetSystemRoleName(),
-						Content: info.ChannelSetting.SystemPrompt,
-					}
-					request.Messages = append([]dto.Message{systemMessage}, request.Messages...)
-				} else if info.ChannelSetting.SystemPromptOverride {
-					common.SetContextKey(c, constant.ContextKeySystemPromptOverride, true)
-					// 如果有系统提示，且允许覆盖，则拼接到前面
-					for i, message := range request.Messages {
-						if message.Role == request.GetSystemRoleName() {
-							if message.IsStringContent() {
-								request.Messages[i].SetStringContent(info.ChannelSetting.SystemPrompt + "\n" + message.StringContent())
-							} else {
-								contents := message.ParseContent()
-								contents = append([]dto.MediaContent{
-									{
-										Type: dto.ContentTypeText,
-										Text: info.ChannelSetting.SystemPrompt,
-									},
-								}, contents...)
-								request.Messages[i].Content = contents
-							}
-							break
-						}
-					}
-				}
-			}
+		if chat, ok := convertedRequest.(*dto.GeneralOpenAIRequest); ok {
+			applySystemPromptIfNeeded(c, info, chat)
 		}
 
 		jsonData, err := common.Marshal(convertedRequest)
@@ -203,18 +136,10 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 
 		// apply param override
 		if len(info.ParamOverride) > 0 {
-			jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
-			if err != nil {
-				return newAPIErrorFromParamOverride(err)
-			}
+			var handled bool
 			var overrideErr *types.NewAPIError
-			switch convertedRequest.(type) {
-			case dto.OpenAIResponsesRequest, *dto.OpenAIResponsesRequest:
-				jsonData, overrideErr = finalizeGPT6ResponsesJSONAfterOverride(jsonData, info)
-			default:
-				jsonData, overrideErr = finalizeGPT6ChatJSONAfterOverride(jsonData, info)
-			}
-			if overrideErr != nil {
+			jsonData, handled, overrideErr = applyConvertedOverride(c, info, adaptor, convertedRequest, jsonData)
+			if handled || overrideErr != nil {
 				return overrideErr
 			}
 		}

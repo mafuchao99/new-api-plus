@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/stretchr/testify/assert"
@@ -124,7 +125,7 @@ func TestChatCompletionsRequestToResponsesRequestGPT6Rules(t *testing.T) {
 		assert.Equal(t, `"user1"`, string(out.SafetyIdentifier))
 
 		var tools []map[string]any
-		require.NoError(t, json.Unmarshal(out.Tools, &tools))
+		require.NoError(t, common.Unmarshal(out.Tools, &tools))
 		require.Len(t, tools, 3)
 		assert.Equal(t, true, tools[0]["strict"])
 		assert.Equal(t, false, tools[1]["strict"])
@@ -159,13 +160,13 @@ func TestResponsesResponseToChatCompletionsMixedOutputAndCacheWriteUsage(t *test
 					Arguments: json.RawMessage(`"{\"n\":2}"`),
 				},
 			},
-			Usage: &dto.Usage{
-				InputTokens:  100,
-				OutputTokens: 5,
-				TotalTokens:  105,
-				InputTokensDetails: &dto.InputTokenDetails{
+			Usage: &dto.ResponsesUsage{
+				InputTokens:  common.GetPointer(100),
+				OutputTokens: common.GetPointer(5),
+				TotalTokens:  common.GetPointer(105),
+				InputTokensDetails: &dto.ResponsesInputDetails{
 					CachedTokens:     4,
-					CacheWriteTokens: 40,
+					CacheWriteTokens: common.GetPointer(40),
 				},
 			},
 		}
@@ -200,14 +201,14 @@ func TestResponsesResponseToChatCompletionsMixedOutputAndCacheWriteUsage(t *test
 					Content: []dto.ResponsesOutputContent{{Type: "output_text", Text: "ok"}},
 				},
 			},
-			Usage: &dto.Usage{
-				InputTokens:  100,
-				OutputTokens: 5,
-				TotalTokens:  105,
-				InputTokensDetails: &dto.InputTokenDetails{
+			Usage: &dto.ResponsesUsage{
+				InputTokens:  common.GetPointer(100),
+				OutputTokens: common.GetPointer(5),
+				TotalTokens:  common.GetPointer(105),
+				InputTokensDetails: &dto.ResponsesInputDetails{
 					CachedTokens:         4,
-					CachedCreationTokens: 40,
-					CacheWriteTokens:     40,
+					CachedCreationTokens: common.GetPointer(40),
+					CacheWriteTokens:     common.GetPointer(40),
 				},
 			},
 		}

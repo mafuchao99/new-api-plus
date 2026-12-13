@@ -135,23 +135,36 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	}
 
 	if !model_setting.GetGlobalSettings().PassThroughRequestEnabled &&
-		!info.ChannelSetting.PassThroughBodyEnabled {
-		effectiveEffort := ""
-		if request.Thinking != nil && strings.EqualFold(strings.TrimSpace(request.Thinking.Type), "disabled") {
-			effectiveEffort = "none"
-		} else if effort := strings.TrimSpace(request.GetEfforts()); effort != "" {
-			effectiveEffort = effort
+		!info.ChannelSetting.PassThroughBodyEnabled && !routeAfterChatOverride(info) {
+		var openAIRequest *dto.GeneralOpenAIRequest
+		var useResponses bool
+		var routeErr *types.NewAPIError
+		if info.ChannelType == constant.ChannelTypeCodex && len(info.ParamOverride) > 0 {
+			// Codex cannot convert a Messages request directly. Evaluate the
+			// override on Chat before deciding whether Responses is required.
+			openAIRequest, err = service.ClaudeToOpenAIRequest(*request, info)
+			if err != nil {
+				return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+			}
+			useResponses, routeErr = routeChatRequest(c, info, openAIRequest)
 		} else {
-			effectiveEffort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName)
+			effectiveEffort := strings.TrimSpace(request.GetEfforts())
+			if request.Thinking != nil && strings.EqualFold(strings.TrimSpace(request.Thinking.Type), "disabled") {
+				effectiveEffort = "none"
+			} else if effectiveEffort == "" {
+				effectiveEffort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName)
+			}
+			useResponses, routeErr = shouldRouteChatToResponses(c, info, dto.HasClaudeToolDefinitions(request), effectiveEffort)
 		}
-		useResponses, routeErr := shouldRouteChatToResponses(c, info, dto.HasClaudeToolDefinitions(request), effectiveEffort)
 		if routeErr != nil {
 			return routeErr
 		}
 		if useResponses {
-			openAIRequest, convErr := service.ClaudeToOpenAIRequest(*request, info)
-			if convErr != nil {
-				return types.NewError(convErr, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+			if openAIRequest == nil {
+				openAIRequest, err = service.ClaudeToOpenAIRequest(*request, info)
+				if err != nil {
+					return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+				}
 			}
 
 			usage, newApiErr := chatCompletionsViaResponses(c, info, adaptor, openAIRequest)
@@ -191,18 +204,10 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 		// apply param override
 		if len(info.ParamOverride) > 0 {
-			jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
-			if err != nil {
-				return newAPIErrorFromParamOverride(err)
-			}
+			var handled bool
 			var overrideErr *types.NewAPIError
-			switch convertedRequest.(type) {
-			case *dto.GeneralOpenAIRequest, dto.GeneralOpenAIRequest:
-				jsonData, overrideErr = finalizeGPT6ChatJSONAfterOverride(jsonData, info)
-			case dto.OpenAIResponsesRequest, *dto.OpenAIResponsesRequest:
-				jsonData, overrideErr = finalizeGPT6ResponsesJSONAfterOverride(jsonData, info)
-			}
-			if overrideErr != nil {
+			jsonData, handled, overrideErr = applyConvertedOverride(c, info, adaptor, convertedRequest, jsonData)
+			if handled || overrideErr != nil {
 				return overrideErr
 			}
 		}

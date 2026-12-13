@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
@@ -13,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -329,33 +331,27 @@ func TestCalculateTextQuotaSummaryBillsOpenAICacheWriteTokens(t *testing.T) {
 		require.Equal(t, 4884, summary.Quota)
 	})
 
-	t.Run("converted Responses-to-Chat usage preserves cache_write_tokens", func(t *testing.T) {
-		_, usage, err := ResponsesResponseToChatCompletionsResponse(&dto.OpenAIResponsesResponse{
-			Model: "gpt-6.3-astra",
-			Output: []dto.ResponsesOutput{
-				{
-					Type:    "message",
-					Role:    "assistant",
-					Content: []dto.ResponsesOutputContent{{Type: "output_text", Text: "ok"}},
-				},
-			},
-			Usage: &dto.Usage{
-				InputTokens:  100,
-				OutputTokens: 5,
-				TotalTokens:  105,
-				InputTokensDetails: &dto.InputTokenDetails{
-					CachedTokens:     4,
-					CacheWriteTokens: 40,
-				},
-			},
-		}, "chatcmpl_cache_write")
-		require.NoError(t, err)
-
-		summary := calculateTextQuotaSummary(ctx, relayInfo, usage)
-		require.Equal(t, 40, summary.CacheCreationTokens)
-		// (100 - 4 - 40) + 4*0.1 + 40*1.25 + 5*2 = 56 + 0.4 + 50 + 10 = 116.4 -> 116.
-		require.Equal(t, 116, summary.Quota)
-	})
+	for _, tc := range []struct {
+		name, fields string
+		write, quota int
+	}{
+		{"native", `"input_tokens_details":{"cached_tokens":4,"cache_write_tokens":40}`, 40, 116},
+		{"legacy", `"input_tokens_details":{"cached_tokens":4,"cached_creation_tokens":40}`, 40, 116},
+		{"nested alias", `"input_tokens_details":{"cached_tokens":4,"cache_creation_tokens":40}`, 40, 116},
+		{"top level", `"input_tokens_details":{"cached_tokens":4},"cache_creation_input_tokens":40`, 40, 116},
+		{"native zero wins", `"input_tokens_details":{"cached_tokens":4,"cache_write_tokens":0,"cache_creation_tokens":40},"cache_creation_input_tokens":40`, 0, 106},
+		{"nested wins", `"input_tokens_details":{"cached_tokens":4,"cache_creation_tokens":40},"cache_creation_input_tokens":60`, 40, 116},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp dto.OpenAIResponsesResponse
+			require.NoError(t, common.UnmarshalJsonStr(`{"model":"gpt-6.3-astra","usage":{"input_tokens":100,"output_tokens":5,`+tc.fields+`}}`, &resp))
+			_, usage, err := ResponsesResponseToChatCompletionsResponse(&resp, "chatcmpl_cache_write")
+			require.NoError(t, err)
+			summary := calculateTextQuotaSummary(ctx, relayInfo, usage)
+			assert.Equal(t, tc.write, summary.CacheCreationTokens)
+			assert.Equal(t, tc.quota, summary.Quota)
+		})
+	}
 
 	t.Run("compatible fields use larger non-negative value", func(t *testing.T) {
 		details := dto.InputTokenDetails{CachedCreationTokens: 40, CacheWriteTokens: 30}
