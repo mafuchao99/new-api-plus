@@ -391,28 +391,44 @@ func GenRelayInfoResponses(c *gin.Context, request *dto.OpenAIResponsesRequest) 
 	info := genBaseRelayInfo(c, request)
 	info.RelayMode = relayconstant.RelayModeResponses
 	info.RelayFormat = types.RelayFormatOpenAIResponses
+	info.InitResponsesUsageInfo(request)
+	return info
+}
 
-	info.ResponsesUsageInfo = &ResponsesUsageInfo{
-		BuiltInTools: make(map[string]*BuildInToolInfo),
+func (info *RelayInfo) InitResponsesUsageInfo(request *dto.OpenAIResponsesRequest) {
+	if info == nil {
+		return
 	}
-	if len(request.Tools) > 0 {
-		for _, tool := range request.GetToolsMap() {
-			toolType := common.Interface2String(tool["type"])
+	if info.ResponsesUsageInfo == nil {
+		info.ResponsesUsageInfo = &ResponsesUsageInfo{
+			BuiltInTools: make(map[string]*BuildInToolInfo),
+		}
+	} else if info.ResponsesUsageInfo.BuiltInTools == nil {
+		info.ResponsesUsageInfo.BuiltInTools = make(map[string]*BuildInToolInfo)
+	}
+	if request == nil || len(request.Tools) == 0 {
+		return
+	}
+	for _, tool := range request.GetToolsMap() {
+		toolType := common.Interface2String(tool["type"])
+		if toolType == "" {
+			continue
+		}
+		if _, exists := info.ResponsesUsageInfo.BuiltInTools[toolType]; !exists {
 			info.ResponsesUsageInfo.BuiltInTools[toolType] = &BuildInToolInfo{
 				ToolName:  toolType,
 				CallCount: 0,
 			}
-			switch toolType {
-			case dto.BuildInToolWebSearchPreview:
-				searchContextSize := common.Interface2String(tool["search_context_size"])
-				if searchContextSize == "" {
-					searchContextSize = "medium"
-				}
-				info.ResponsesUsageInfo.BuiltInTools[toolType].SearchContextSize = searchContextSize
+		}
+		switch toolType {
+		case dto.BuildInToolWebSearchPreview, "web_search":
+			searchContextSize := common.Interface2String(tool["search_context_size"])
+			if searchContextSize == "" {
+				searchContextSize = "medium"
 			}
+			info.ResponsesUsageInfo.BuiltInTools[toolType].SearchContextSize = searchContextSize
 		}
 	}
-	return info
 }
 
 func GenRelayInfoGemini(c *gin.Context, request dto.Request) *RelayInfo {

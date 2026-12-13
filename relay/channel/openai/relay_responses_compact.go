@@ -1,11 +1,13 @@
 package openai
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
 
@@ -13,6 +15,10 @@ import (
 )
 
 func OaiResponsesCompactionHandler(c *gin.Context, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	return OaiResponsesCompactionHandlerWithInfo(c, nil, resp)
+}
+
+func OaiResponsesCompactionHandlerWithInfo(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 
 	responseBody, err := io.ReadAll(resp.Body)
@@ -24,15 +30,18 @@ func OaiResponsesCompactionHandler(c *gin.Context, resp *http.Response) (*dto.Us
 	if err := common.Unmarshal(responseBody, &compactResp); err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	if oaiError := compactResp.GetOpenAIError(); oaiError != nil && (oaiError.Type != "" || oaiError.Message != "" || oaiError.Code != nil) {
-		errStatus := resp.StatusCode
-		if errStatus == 0 || (errStatus >= http.StatusOK && errStatus < http.StatusMultipleChoices) {
-			errStatus = http.StatusBadGateway
-		}
-		return nil, types.WithOpenAIError(*oaiError, errStatus)
+	if apiErr := responsesObjectError(common.JsonRawMessageToString(compactResp.Status), compactResp.GetOpenAIError(), resp.StatusCode); apiErr != nil {
+		return nil, apiErr
 	}
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	return compactResp.Usage.ToUsage(), nil
+	outputText := ""
+	if !compactResp.Usage.HasCounts() {
+		trimmed := bytes.TrimSpace(compactResp.Output)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("[]")) {
+			outputText = string(trimmed)
+		}
+	}
+	return resolveResponsesUsage(c, info, compactResp.Usage, outputText), nil
 }

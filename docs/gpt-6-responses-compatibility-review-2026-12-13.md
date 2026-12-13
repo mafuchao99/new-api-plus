@@ -5,9 +5,21 @@
 - 第二轮审查基线为 `44ce165cbbfb6eedfb98bf9b028d22e7413a107e`，重点核对自动路由后的出站请求、客户端响应、用量与日志。
 - 第三轮审查基线为 `fb38dc77064df7246a05f8dc2aeb3b4e2025c9b7`，重点复核第 11–18 项的修复及跨协议、多轮和参数覆盖场景。
 - 第四轮审查基线为 `4df370afc6d2050663e8ea6baeba7bf3551c2757`，复核第 19–28 项，补测终止事件顺序、缓存字段变体和带条件的参数覆盖。
+- 第五轮审查基线为 `31e941c6eaf7c065b4ce1bbd504e1cab913979c8`，沿线路定价、用量转换和最终结算复核倍率、按次与表达式计费。
 - 对照版本为 [sub2api v0.2.29](https://github.com/Wei-Shaw/sub2api/tree/v0.2.29)，提交为 `b0d97176144fddc6e860a011bb43e10397650165`。
 
 ## 复审结论
+
+**第五轮第 40–43 项已修复。** 同一组 172 个本地线路计费场景，基线通过 92 个，修复后全部通过。下表中的额度来自固定测试配置。计算过程、Compact 换价、空流和失败请求的处理见[第五轮线路计费修复记录](#第五轮线路计费修复记录)。
+
+| 编号 | 影响 | 修复后实测 |
+| --- | --- | --- |
+| [40](#40-总量与单侧用量缺失) | 只报总量或单侧计数时可能少扣 | 总量 105、输出 5 可反推输入 100。仅有总量时估算拆分，合计仍为 105 |
+| [41](#41-混合音频与按次价格) | 混合音频漏计文本，固定价可能结算为 0 | 同一份音频用量经原生 Responses、Chat 或 Messages 结算一致。按次单价 0.065 对应 32500 |
+| [42](#42-终止帧明细合并与冲突处理) | 重复终止帧可能覆盖显式零值或混入冲突明细 | 首帧明确缓存读取 0 时保持 220 额度。首帧缺失、后续合法补报 80 时结算 76 |
+| [43](#43-内置工具按实际调用计费) | 声明未调用也可能扣费，真实调用可能漏扣或重复扣 | 普通文本 220，一次联网搜索 5220，音频加一次联网搜索 5224。按次线路免工具附加费 |
+
+### 第四轮结论
 
 **第四轮第 29–39 项均已修复并通过本地回归。** 复审时还修复了流式退出与日志计数的两处并发问题。下表为修复后的结果，原始复现和修复前数值保留在[第四轮审查记录](#第四轮审查记录4df370af)。具体实现、验收用例和验证边界见[第四轮修复记录](#第四轮修复记录)。
 
@@ -1284,6 +1296,133 @@ Chat 流式和非流式均保留总量 105、输出 5、缓存写入 40，但 `c
 在 `16f63c245` 复审时补充修复了两处低概率边界一致性问题：
 
 - **用量明细补全边界**（[dto/responses_usage.go](../dto/responses_usage.go)）：此前 `ResponsesUsage.merge` 在 `input_tokens` 与 `output_tokens` 均非空时直接返回，若同帧顶层 `event.usage` 或后续终止帧仅补充缺失的 `input_tokens_details` / `output_tokens_details` / 缓存写入别名，会被提前跳过。现改为在输入、输出与总量不冲突时允许补全缺失明细，仍拒绝计数冲突的重复终止帧，防止不同快照串数或破坏显式零值语义。
-- **非流式 HTTP 200 失败体检测统一**（[relay/channel/openai/relay_responses.go](../relay/channel/openai/relay_responses.go)、[relay/channel/openai/chat_via_responses.go](../relay/channel/openai/chat_via_responses.go)、[relay/channel/openai/relay_responses_compact.go](../relay/channel/openai/relay_responses_compact.go)）：与流式 `responsesStreamError` 对齐，非流式原生 Responses、Chat/Messages 回转与 Compact 均同时检查 `status="failed"` 以及 `error.type` / `error.message` / `error.code`；上游以 HTTP 2xx 携带失败体时统一映射为 HTTP 502，不再误返回 200 成功体。
+- **非流式 HTTP 200 失败体检测统一**（[relay/channel/openai/relay_responses.go](../relay/channel/openai/relay_responses.go)、[relay/channel/openai/chat_via_responses.go](../relay/channel/openai/chat_via_responses.go)、[relay/channel/openai/relay_responses_compact.go](../relay/channel/openai/relay_responses_compact.go)）：与流式 `responsesStreamError` 对齐，非流式原生 Responses 和 Chat/Messages 回转检查 `status="failed"` 及 `error.type` / `error.message` / `error.code`。第四轮的 Compact 仅检查错误对象，只有失败状态的分支在[第五轮补齐](#失败空流与-compact-换价)。
 
 新增回归用例位于 [dto/openai_response_cache_test.go](../dto/openai_response_cache_test.go)（`TestResponsesUsageMergeDetailsAfterCounts`）与 [relay/channel/openai/responses_compat_test.go](../relay/channel/openai/responses_compat_test.go)（`TestResponsesTerminalUsage` 新增 `counts then details`、新增 `TestResponsesNonStreamFailure`），已通过 `go vet ./dto ./relay/channel/openai`、`go test -count=1 ./dto ./relay/channel/openai ./relay ./service ./controller`、`go build ./...` 与 `git diff --check`。
+
+## 第五轮线路计费修复记录
+
+本轮从 `31e941c6` 开始，沿[线路价格选择](../relay/helper/price.go)、[上游用量解析](../dto/responses_usage.go)、[文本结算](../service/text_quota.go)、[音频结算](../service/quota.go)检查到 [SettleBilling](../service/billing.go)。对照的是交给计费会话的最终额度。预扣与最终额度之差仍由原计费会话处理。没有调整后台价格、用户权限或线路选择规则。
+
+### 测试价格与对账方法
+
+使用模型 `gpt-6.3-astra`，分组倍率为 1，每计价单位折算 500000 额度。除折扣用例外，用户线路系数为 1。以下数字用于复算本轮示例，实际价格取决于后台配置。
+
+| 计费方式 | 测试配置 | 输入 100、输出 5，均为文本 |
+| --- | --- | --- |
+| 倍率 | 模型倍率 1，线路倍率 2，补全倍率 2，缓存读取 0.1、写入 1.25，音频倍率 3、音频补全倍率 1 | `(100 + 5 × 2) × 2 = 220` |
+| 表达式 | `tier("base",p*2+c*4+cr*0.2+cc*2.5+ao*6)` | `(100 × 2 + 5 × 4) × 500000 / 1000000 = 110` |
+| 按次 | 单价 0.065 | `0.065 × 500000 = 32500` |
+
+表达式中 `p`、`c` 分别表示扣除独立计价分项后的输入和输出，`cr`、`cc`、`ao` 分别表示缓存读取、缓存写入和音频输出。只有表达式引用相应变量时才从总量中剔除该分项，详见[计费表达式说明](../pkg/billingexpr/expr.md)。为用户单独设置 0.5 的线路系数后，表中普通文本的三种结果依次为 110、55、16250。
+
+### 40 总量与单侧用量缺失
+
+**复现与影响。** 上游只返回 `{"total_tokens":105}` 时，旧逻辑会把用量视为齐全。结算读取的输入、输出却都为 0，可能触发零用量处理。另一个实测例子是只返回 `{"output_tokens":5}`，请求已有 24 个预估输入 token。旧倍率结算仅收 20，补齐输入后为 `(24 + 5 × 2) × 2 = 68`。
+
+[统一转换](../dto/responses_usage.go#L258)先判定哪些计数可以直接确定。原生 Responses、Chat/Messages 自动转换的流式和非流式响应，以及 Compact 成功响应均采用以下规则。
+
+| 上游用量 | 本地已知条件 | 最终输入 / 输出 | 依据 |
+| --- | --- | --- | --- |
+| `input_tokens=100, output_tokens=5` | 任意估算 | 100 / 5 | 双侧实报优先 |
+| `total_tokens=105, output_tokens=5` | 无 | 100 / 5 | 由一致的总量减去已报侧 |
+| `total_tokens=105` | 预估输入 100、输出 5 | 100 / 5 | 按估算比例拆分，取整后另一侧取余 |
+| `total_tokens=105` | 两侧预估均为 20，缓存读取 90，推理 10 | 90 / 15 | 总量允许时，输入和输出不能低于已报明细所需的数量 |
+| `total_tokens=105` | 仅预估输入 80 | 80 / 25 | 优先满足可估的一侧 |
+| `total_tokens=105` | 无预估、无明细 | 105 / 0 | 全部归入输入，避免凭空放大输出费用 |
+| `input_tokens=100` | 有输出文本 | 100 / 估算输出 | 只补缺失侧，并保留上游明细 |
+| `input_tokens=0, output_tokens=5` | 预估输入 24 | 0 / 5 | 明确的零值不补估 |
+| `total_tokens=0` 或双侧明确为 0 | 有预估 | 0 / 0 | 保留零用量处理 |
+
+[原生处理器](../relay/channel/openai/relay_responses.go)和[回转处理器](../relay/channel/openai/chat_via_responses.go)优先使用已收集的输出增量，缺少增量时可从终止响应中提取文本、拒绝说明和函数调用内容。[Compact](../relay/channel/openai/relay_responses_compact.go)使用请求预估和可用的输出内容。采用估算时标记 `ContextKeyLocalCountTokens`。**只有总量时无法还原供应商真实的输入输出比例**，即使总量完全一致，输入、输出价格不同也会造成金额差异。
+
+### 41 混合音频与按次价格
+
+以下为触发漏计的最小用量示例。上游只提供音频明细，未提供 `text_tokens`。
+
+```json
+{
+  "input_tokens": 100,
+  "output_tokens": 5,
+  "output_tokens_details": {"audio_tokens": 2}
+}
+```
+
+旧 Chat 音频分支只读文本明细，实际仅计算 `2 × 3 × 2 = 12`。原生 Responses 和 Messages 在相同条件下可能按纯文本结算 220。另一个问题是按次价格已在预扣阶段确定，但音频结算没有把 `ModelPrice` 传给计算函数，导致实收为 0。
+
+- [结算分流](../relay/chat_completions_via_responses.go#L191)让原生 Responses、Chat 和经 Responses 回转的 Messages 在有音频 token 且模型配置了音频倍率时使用相同的音频结算逻辑。原生 `gpt-4o-audio` 的专用入口保留。
+- [音频用量计算](../service/quota.go#L150)在文本明细为 0 且总量大于音频量时，以该侧总量减音频量补足文本。非零文本明细直接使用，纯音频不再补文本。缓存读写和图片按各自倍率计价，普通文本余量最低为 0。
+- 本例的倍率结果为 `(100 + 3 × 2 + 2 × 3 × 1) × 2 = 224`。表达式单列 `ao`，故 `c = 5 − 2 = 3`，结果为 `(100 × 2 + 3 × 4 + 2 × 6) / 2 = 112`。若再报告缓存读取 80，倍率和表达式结果分别为 80、40。
+- 音频和实时语音结算均传递有效按次价格。0.065 的按次线路收取 32500，混合音频使用 0.5 用户系数时收取 16250。表达式结算成功时只采用表达式计算的基础费用，避免再叠加倍率费用。
+
+### 42 终止帧明细合并与冲突处理
+
+**复现与影响。** 第一帧已有输入 100、输出 5，第二帧只报总量 999 和缓存读取 80。旧逻辑只核对同名字段，允许第二帧的缓存数据进入结算，倍率额度从 220 降到 76。
+
+```text
+data: {"type":"response.done","response":{"usage":{"input_tokens":100,"output_tokens":5}}}
+
+data: {"type":"response.completed","usage":{"total_tokens":999,"input_tokens_details":{"cached_tokens":80}}}
+```
+
+[用量合并](../dto/responses_usage.go)用指针区分未提供和明确的 0。同帧先读 `response.usage`，再由事件顶层 `usage` 补缺。后续终止帧逐字段补齐，并校验已有计数、输入输出之和与总量是否一致。若新增计数与之前的计数冲突，整份新增用量都跳过，避免只取其中的优惠明细。
+
+| 首份用量 | 后续终止帧 | 结算结果 |
+| --- | --- | --- |
+| 输入 100、输出 5，未报缓存读取 | 仅补缓存读取 80 | 接受明细，倍率 76、表达式 38 |
+| 同上，明确缓存读取 0 | 缓存读取 80 | 保留 0，倍率 220、表达式 110 |
+| 同上，未报总量 | 总量 999，缓存读取 80 | 拒绝冲突用量，倍率 220、表达式 110 |
+| 明确 `cache_write_tokens=0` | 顶层 `cache_creation_input_tokens=40` | 保留首个明确的 0 |
+| 输出 5，推理明细 3 | 补音频输出 2 | 保留两项明细，输出仍为 5，推理不重复计费 |
+
+单个对象内仍沿用第 30 项缓存写入别名优先级。跨帧的第一个明确值优先，重复终止事件不会累加 token。
+
+### 43 内置工具按实际调用计费
+
+旧非流式路径可能把 `tools` 中声明的搜索能力当成已执行调用。声明联网搜索和文件搜索但未使用时，原生请求实收 6470，正确结果为 220。相反，Chat 回转实际执行一次联网搜索时可能只收文本费用 220。
+
+[工具调用统计](../relay/channel/openai/relay_responses.go)同时检查非流式 `output`、流式 `response.output_item.done` 和终止帧的 `response.output`。`web_search_call` 计入 `web_search_preview`，`file_search_call` 计入 `file_search`。仅声明工具、`output_item.added` 和同名普通 `function_call` 均不产生搜索费用。
+
+- 通过 `call_id`、`id`、`item_id` 识别重复调用。缺少 ID 时结合 `output_index` 和单份输出中的调用数，取已识别调用数、完成事件计数和各终止快照计数的最大值。完成事件与最终结果只有一边携带 ID 时，同一调用计一次。两个不同 ID 的调用计两次。
+- 第一份终止输出只有文本，后续终止帧才出现搜索时，仍补记搜索。失败响应不写入成功调用统计。图片生成调用同时保留质量和尺寸，沿用现有定价。
+- [文本和音频共用的附加费计算](../service/text_quota.go#L279)沿用现有工具价格及分组倍率。表达式结算优先使用分组前的实际额度合并工具费，再统一取整。按次线路免工具附加费。音频消费日志同步记录搜索次数和单价。
+
+下表使用一次联网搜索 5000、一次文件搜索 1250 的测试额度。每行输入 100、输出 5，音频行包含 2 个音频输出 token。
+
+| 实际调用 | 倍率 | 表达式 | 按次 |
+| --- | ---: | ---: | ---: |
+| 只声明工具，未调用 | 220 | 110 | 32500 |
+| 联网搜索一次，完成事件和终止帧重复上报 | 5220 | 5110 | 32500 |
+| 联网搜索两次，调用 ID 不同 | 10220 | 10110 | 32500 |
+| 联网搜索与文件搜索各一次 | 6470 | 6360 | 32500 |
+| 混合音频与一次联网搜索 | 5224 | 5112 | 32500 |
+| 混合音频与一次文件搜索 | 1474 | 1362 | 32500 |
+
+### 失败、空流与 Compact 换价
+
+1. **失败体只含状态。** 第四轮记录高估了 Compact 的覆盖范围。HTTP 200 返回 `{"status":"failed","usage":{}}` 且没有 `error` 对象时，旧实现可能按成功响应估算。[Compact 响应结构](../dto/openai_compaction.go)现保留状态，并在写回客户端和估算前复用统一失败检查。该例返回 502，模拟计费会话没有收到成功结算。
+2. **空流。** 只有 `data: [DONE]`，无 Responses 终止事件、无文本和计数时，Chat、Messages 过去会把预估输入 24 当作实际用量，倍率、表达式和按次分别收取 48、24、32500。现在与原生入口一致，三种模式均按 0 结算。正常完成但缺少用量的响应仍按第 40 项处理。
+3. **映射后变更计费模式。** 将 `gpt-6.3-astra` 映射到 `mapped`，目标 `mapped-openai-compact` 配置按次 0.037。旧表达式快照可能让结算继续采用原价 110。[Compact 结算](../relay/responses_handler.go#L165)在重算目标价格前暂存原价格、表达式快照和请求输入，清除旧表达式状态，按映射目标结算 18500，随后恢复原定价字段。三种原始计费模式都验证了这一切换。
+4. **并发与订阅状态。** 竞态检测发现，Compact 结算后写回模型名与异步性能统计读取模型名并发发生。现只恢复定价相关字段，不再重复写模型名。结算沿用原请求对象，便于计费会话更新订阅差额并供消费日志和余额提醒读取。
+
+### 第五轮验证范围与复跑方法
+
+独立验收使用内存 SQLite、模拟 HTTP 上游和记录最终额度的计费会话。成功请求核对结算次数及额度，失败请求核对没有成功结算。实时语音用例直接调用结算函数。下表为临时 Go overlay 在基线和修复版本上的同组对照结果，按次组多一个实时语音用例。
+
+| 计费模式 | 场景数 | 基线通过 | 基线失败 | 修复后通过 |
+| --- | ---: | ---: | ---: | ---: |
+| 倍率 | 57 | 22 | 35 | 57 |
+| 表达式 | 57 | 25 | 32 | 57 |
+| 按次 | 58 | 45 | 13 | 58 |
+| 合计 | 172 | 92 | 80 | 172 |
+
+172 是本次独立验收的场景数，临时 overlay 未纳入仓库。仓库保留了[用量与冲突用例](../dto/openai_response_cache_test.go#L110)、[跨协议响应与工具统计用例](../relay/channel/openai/responses_compat_test.go#L318)、[Chat 自动转换用例](../relay/responses_handler_test.go#L68)和[三种模式的结算用例](../service/text_quota_test.go#L557)。可在仓库根目录复跑本轮核心回归。
+
+```bash
+go test -count=1 -run 'TestResponsesUsage(MergeExplicitZeroAndConflicts|HasCountsAndFallback)$' ./dto
+go test -count=1 -run 'TestResponses(PartialAndTotalOnlyUsageAcrossPaths|BuiltInToolCountingAndImageGeneration)$' ./relay/channel/openai
+go test -count=1 -run '^TestChatViaResponsesInitializesAndTracksBuiltInSearchCalls$' ./relay
+go test -count=1 -run 'Test(CalculateAudioConsumeQuotaFixedPriceAndMixedUsage|ResponsesTotalOnlyAndBuiltInToolBillingParity)$' ./service
+```
+
+全量 `go test -count=1 ./...` 通过，覆盖 28 个有测试的包。`go build ./...`、相关包的 `go vet` 和 `git diff --check` 通过。定向 `go test -race` 覆盖 `dto`、`relay`、`relay/helper`、`relay/channel/openai`、`service`、`controller` 以及独立验收场景，修复 Compact 并发读写后通过。未请求真实供应商，未对生产钱包或订阅执行扣款，也未核验供应商账单。

@@ -89,7 +89,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				return newApiErr
 			}
 
-			consumeChatViaResponses(c, info, usage)
+			consumeResponsesUsage(c, info, usage)
 			return nil
 		}
 	}

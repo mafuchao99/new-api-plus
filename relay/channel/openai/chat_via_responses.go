@@ -36,7 +36,7 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
-	if apiErr := responsesObjectError(&responsesResp, resp.StatusCode); apiErr != nil {
+	if apiErr := responsesObjectError(common.JsonRawMessageToString(responsesResp.Status), responsesResp.GetOpenAIError(), resp.StatusCode); apiErr != nil {
 		return nil, apiErr
 	}
 
@@ -46,12 +46,12 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
+	var toolTracker responsesBuiltInToolTracker
+	toolTracker.observeOutput(responsesResp.Output)
+
 	if !responsesResp.Usage.HasCounts() {
-		text := service.ExtractOutputTextFromResponses(&responsesResp)
-		if refusal := chatResp.Choices[0].Message.Refusal; refusal != nil {
-			text += *refusal
-		}
-		usage = service.ResponseText2Usage(c, text, info.UpstreamModelName, info.GetEstimatePromptTokens())
+		outputText := extractResponsesOutputTextForUsage(&responsesResp)
+		usage = resolveResponsesUsage(c, info, responsesResp.Usage, outputText)
 		chatResp.Usage = *usage
 	}
 
@@ -71,6 +71,7 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
+	toolTracker.apply(c, info)
 	return usage, nil
 }
 
@@ -86,12 +87,14 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	model := info.UpstreamModelName
 
 	var (
-		counts       dto.ResponsesUsage
-		finishReason string
-		usageText    strings.Builder
-		sentStart    bool
-		sawToolCall  bool
-		streamErr    *types.NewAPIError
+		counts           dto.ResponsesUsage
+		toolTracker      responsesBuiltInToolTracker
+		lastTerminalResp *dto.OpenAIResponsesResponse
+		finishReason     string
+		usageText        strings.Builder
+		sentStart        bool
+		sawToolCall      bool
+		streamErr        *types.NewAPIError
 	)
 
 	toolCallIndexByID := make(map[string]int)
@@ -265,7 +268,18 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 		// After the first terminal event only missing usage may still arrive.
 		if finishReason != "" {
+			switch streamResp.Type {
+			case "response.completed", "response.incomplete", "response.done":
+			default:
+				return
+			}
 			counts.MergeEvent(&streamResp)
+			if streamResp.Response != nil {
+				if lastTerminalResp == nil || len(lastTerminalResp.Output) == 0 {
+					lastTerminalResp = streamResp.Response
+				}
+				toolTracker.observeOutput(streamResp.Response.Output)
+			}
 			return
 		}
 		switch streamResp.Type {
@@ -315,6 +329,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		case "response.output_item.added", "response.output_item.done":
 			if streamResp.Item == nil {
 				break
+			}
+			if streamResp.Type == dto.ResponsesOutputTypeItemDone {
+				toolTracker.observeDoneEvent(&streamResp)
 			}
 			if streamResp.Item.Type != "function_call" {
 				break
@@ -390,6 +407,10 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		case "response.completed", "response.incomplete", "response.done":
 			counts.MergeEvent(&streamResp)
 			if streamResp.Response != nil {
+				if lastTerminalResp == nil || len(lastTerminalResp.Output) == 0 {
+					lastTerminalResp = streamResp.Response
+				}
+				toolTracker.observeOutput(streamResp.Response.Output)
 				if streamResp.Response.Model != "" {
 					model = streamResp.Response.Model
 				}
@@ -414,9 +435,16 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return counts.ToUsage(), streamErr
 	}
 
-	usage := counts.ToUsage()
-	if !counts.HasCounts() {
-		usage = service.ResponseText2Usage(c, usageText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+	outputText := usageText.String()
+	if !counts.HasCounts() && outputText == "" && lastTerminalResp != nil {
+		outputText = extractResponsesOutputTextForUsage(lastTerminalResp)
+	}
+	var usage *dto.Usage
+	if finishReason == "" && outputText == "" && !counts.HasAnyCount() {
+		// An empty stream gives no evidence of a completed request.
+		usage = counts.ToUsage()
+	} else {
+		usage = resolveResponsesUsage(c, info, &counts, outputText)
 	}
 	if !sendStartIfNeeded() {
 		return nil, streamErr
@@ -443,5 +471,6 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if info.RelayFormat == types.RelayFormatOpenAI {
 		helper.Done(c)
 	}
+	toolTracker.apply(c, info)
 	return usage, nil
 }

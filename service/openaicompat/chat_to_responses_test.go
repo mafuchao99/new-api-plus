@@ -165,7 +165,7 @@ func TestResponsesResponseToChatCompletionsMixedOutputAndCacheWriteUsage(t *test
 				OutputTokens: common.GetPointer(5),
 				TotalTokens:  common.GetPointer(105),
 				InputTokensDetails: &dto.ResponsesInputDetails{
-					CachedTokens:     4,
+					CachedTokens:     common.GetPointer(4),
 					CacheWriteTokens: common.GetPointer(40),
 				},
 			},
@@ -206,7 +206,7 @@ func TestResponsesResponseToChatCompletionsMixedOutputAndCacheWriteUsage(t *test
 				OutputTokens: common.GetPointer(5),
 				TotalTokens:  common.GetPointer(105),
 				InputTokensDetails: &dto.ResponsesInputDetails{
-					CachedTokens:         4,
+					CachedTokens:         common.GetPointer(4),
 					CachedCreationTokens: common.GetPointer(40),
 					CacheWriteTokens:     common.GetPointer(40),
 				},

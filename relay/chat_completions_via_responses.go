@@ -183,13 +183,13 @@ func applyConvertedOverride(c *gin.Context, info *relaycommon.RelayInfo, adaptor
 	}
 	usage, apiErr := chatJSONViaResponses(c, info, adaptor, data)
 	if apiErr == nil {
-		consumeChatViaResponses(c, info, usage)
+		consumeResponsesUsage(c, info, usage)
 	}
 	return nil, true, apiErr
 }
 
-func consumeChatViaResponses(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
-	if info.RelayFormat != types.RelayFormatClaude &&
+func consumeResponsesUsage(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
+	if usage != nil &&
 		(usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0) &&
 		(ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)) {
 		service.PostAudioConsumeQuota(c, info, usage, "")

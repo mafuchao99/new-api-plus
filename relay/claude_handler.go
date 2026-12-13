@@ -172,7 +172,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 				return newApiErr
 			}
 
-			service.PostTextConsumeQuota(c, info, usage, nil)
+			consumeResponsesUsage(c, info, usage)
 			return nil
 		}
 	}

@@ -440,7 +440,7 @@ func TestComposeTieredTextQuotaKeepsToolCallSurcharges(t *testing.T) {
 	}
 
 	summary := calculateTextQuotaSummary(ctx, relayInfo, usage)
-	quota := composeTieredTextQuota(relayInfo, summary, 1000, &billingexpr.TieredResult{
+	quota := composeTieredQuota(relayInfo, summary.toolCallSummary, 1000, &billingexpr.TieredResult{
 		ActualQuotaBeforeGroup: 1000,
 		ActualQuotaAfterGroup:  1000,
 	})
@@ -509,7 +509,7 @@ func TestComposeTieredTextQuotaFallbackKeepsToolCallSurcharges(t *testing.T) {
 	}
 
 	summary := calculateTextQuotaSummary(ctx, relayInfo, usage)
-	quota := composeTieredTextQuota(relayInfo, summary, 1250, nil)
+	quota := composeTieredQuota(relayInfo, summary.toolCallSummary, 1250, nil)
 
 	require.Equal(t, int64(12500), summary.ToolCallSurchargeQuota.Round(0).IntPart())
 	require.Equal(t, 13750, quota)
@@ -548,8 +548,349 @@ func TestComposeTieredTextQuotaErrorFallbackUsesPreConsumedQuota(t *testing.T) {
 	// falls back to FinalPreConsumedQuota (2000), which differs from
 	// EstimatedQuotaBeforeGroup * GroupRatio (1250).
 	preConsumedFallback := 2000
-	quota := composeTieredTextQuota(relayInfo, summary, preConsumedFallback, nil)
+	quota := composeTieredQuota(relayInfo, summary.toolCallSummary, preConsumedFallback, nil)
 
 	require.Equal(t, int64(12500), summary.ToolCallSurchargeQuota.Round(0).IntPart())
 	require.Equal(t, 14500, quota)
+}
+
+func TestCalculateAudioConsumeQuotaFixedPriceAndMixedUsage(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	t.Run("per-request fixed price 0.065 settles 32500 instead of zero", func(t *testing.T) {
+		relayInfo := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			PriceData: types.PriceData{
+				UsePrice:             true,
+				ModelPrice:           0.065,
+				GroupRatioInfo:       types.GroupRatioInfo{GroupRatio: 1},
+				RouteLineBillingMode: model.RouteLineBillingModePerRequest,
+				RouteLinePrice:       0.065,
+			},
+			StartTime: time.Now(),
+		}
+		usage := &dto.Usage{
+			PromptTokens:     100,
+			CompletionTokens: 5,
+			TotalTokens:      105,
+			CompletionTokenDetails: dto.OutputTokenDetails{
+				AudioTokens: 2,
+			},
+		}
+		quota, qInfo, _, tieredOk := calculateAudioConsumeQuota(ctx, relayInfo, usage)
+		assert.False(t, tieredOk)
+		assert.Equal(t, 0.065, qInfo.ModelPrice)
+		assert.Equal(t, 32500, quota)
+	})
+
+	t.Run("mixed usage without text_tokens derives text remainder without double counting", func(t *testing.T) {
+		relayInfo := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-audio-mix-test",
+			PriceData: types.PriceData{
+				ModelRatio:           1,
+				CompletionRatio:      2,
+				AudioRatio:           10,
+				AudioCompletionRatio: 2,
+				CacheRatio:           1,
+				CacheCreationRatio:   1.25,
+				GroupRatioInfo:       types.GroupRatioInfo{GroupRatio: 1},
+			},
+			StartTime: time.Now(),
+		}
+		usage := &dto.Usage{
+			PromptTokens:     100,
+			CompletionTokens: 5,
+			TotalTokens:      105,
+			CompletionTokenDetails: dto.OutputTokenDetails{
+				AudioTokens: 2,
+			},
+		}
+		// input text = 100, output text = 5-2 = 3 (x2 = 6), output audio = 2 (x10x2 = 40) => 146
+		quota, qInfo, _, _ := calculateAudioConsumeQuota(ctx, relayInfo, usage)
+		assert.Equal(t, 100, qInfo.InputDetails.TextTokens)
+		assert.Equal(t, 3, qInfo.OutputDetails.TextTokens)
+		assert.Equal(t, 2, qInfo.OutputDetails.AudioTokens)
+		assert.Equal(t, 146, quota)
+
+		// Route-line ratio 2x applied via PriceData.ModelRatio.
+		relayInfo.PriceData.ModelRatio = 2
+		quota2x, _, _, _ := calculateAudioConsumeQuota(ctx, relayInfo, usage)
+		assert.Equal(t, 292, quota2x)
+	})
+
+	t.Run("mixed usage with cache read and write avoids double counting", func(t *testing.T) {
+		relayInfo := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-audio-cache-test",
+			PriceData: types.PriceData{
+				ModelRatio:           1,
+				CompletionRatio:      2,
+				AudioRatio:           10,
+				AudioCompletionRatio: 2,
+				CacheRatio:           0.1,
+				CacheCreationRatio:   1.25,
+				GroupRatioInfo:       types.GroupRatioInfo{GroupRatio: 1},
+			},
+			StartTime: time.Now(),
+		}
+		usage := &dto.Usage{
+			PromptTokens:     100,
+			CompletionTokens: 5,
+			TotalTokens:      105,
+			PromptTokensDetails: dto.InputTokenDetails{
+				CachedTokens:     4,
+				CacheWriteTokens: 40,
+			},
+			CompletionTokenDetails: dto.OutputTokenDetails{
+				AudioTokens: 2,
+			},
+		}
+		// base input = 100 - 4 - 40 = 56; cache read = 0.4; cache write = 50;
+		// output text = 3*2 = 6; output audio = 2*10*2 = 40 => 152.4 -> 152
+		quota, _, _, _ := calculateAudioConsumeQuota(ctx, relayInfo, usage)
+		assert.Equal(t, 152, quota)
+	})
+
+	t.Run("explicit text_tokens and pure audio do not double count", func(t *testing.T) {
+		relayInfo := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-audio-explicit-test",
+			PriceData: types.PriceData{
+				ModelRatio:           1,
+				CompletionRatio:      2,
+				AudioRatio:           10,
+				AudioCompletionRatio: 2,
+				GroupRatioInfo:       types.GroupRatioInfo{GroupRatio: 1},
+			},
+			StartTime: time.Now(),
+		}
+		explicit := &dto.Usage{
+			PromptTokens:     100,
+			CompletionTokens: 5,
+			TotalTokens:      105,
+			PromptTokensDetails: dto.InputTokenDetails{
+				TextTokens:  80,
+				AudioTokens: 20,
+			},
+			CompletionTokenDetails: dto.OutputTokenDetails{
+				TextTokens:  3,
+				AudioTokens: 2,
+			},
+		}
+		// 80 + 20*10 + 3*2 + 2*10*2 = 80 + 200 + 6 + 40 = 326
+		quota, qInfo, _, _ := calculateAudioConsumeQuota(ctx, relayInfo, explicit)
+		assert.Equal(t, 80, qInfo.InputDetails.TextTokens)
+		assert.Equal(t, 20, qInfo.InputDetails.AudioTokens)
+		assert.Equal(t, 3, qInfo.OutputDetails.TextTokens)
+		assert.Equal(t, 2, qInfo.OutputDetails.AudioTokens)
+		assert.Equal(t, 326, quota)
+
+		pureAudio := &dto.Usage{
+			PromptTokens:     20,
+			CompletionTokens: 2,
+			TotalTokens:      22,
+			PromptTokensDetails: dto.InputTokenDetails{
+				AudioTokens: 20,
+			},
+			CompletionTokenDetails: dto.OutputTokenDetails{
+				AudioTokens: 2,
+			},
+		}
+		// 20*10 + 2*10*2 = 240
+		quotaPure, qInfoPure, _, _ := calculateAudioConsumeQuota(ctx, relayInfo, pureAudio)
+		assert.Zero(t, qInfoPure.InputDetails.TextTokens)
+		assert.Zero(t, qInfoPure.OutputDetails.TextTokens)
+		assert.Equal(t, 240, quotaPure)
+	})
+
+	t.Run("tiered expression settles mixed audio usage with ao auto-exclusion", func(t *testing.T) {
+		expr := `tier("base", p * 2 + c * 10 + ao * 50)`
+		relayInfo := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-audio-expr-test",
+			PriceData: types.PriceData{
+				GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
+			},
+			TieredBillingSnapshot: &billingexpr.BillingSnapshot{
+				BillingMode:               "tiered_expr",
+				ExprString:                expr,
+				ExprHash:                  billingexpr.ExprHashString(expr),
+				GroupRatio:                1,
+				QuotaPerUnit:              common.QuotaPerUnit,
+				EstimatedQuotaBeforeGroup: 1000,
+				EstimatedQuotaAfterGroup:  1000,
+			},
+			StartTime: time.Now(),
+		}
+		usage := &dto.Usage{
+			PromptTokens:     1000,
+			CompletionTokens: 500,
+			TotalTokens:      1500,
+			CompletionTokenDetails: dto.OutputTokenDetails{
+				AudioTokens: 200,
+			},
+		}
+		// p=1000*2=2000, c=(500-200)*10=3000, ao=200*50=10000 => raw 15000 / 1e6 * 500000 = 7500
+		quota, _, res, tieredOk := calculateAudioConsumeQuota(ctx, relayInfo, usage)
+		require.True(t, tieredOk)
+		require.NotNil(t, res)
+		assert.Equal(t, 7500, quota)
+	})
+
+	t.Run("Responses audio includes actual search calls exactly once except on per-request lines", func(t *testing.T) {
+		usage := &dto.Usage{
+			PromptTokens: 100, CompletionTokens: 5, TotalTokens: 105,
+			CompletionTokenDetails: dto.OutputTokenDetails{AudioTokens: 2},
+		}
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			PriceData: types.PriceData{
+				GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
+				ModelRatio:     2, CompletionRatio: 2, AudioRatio: 3, AudioCompletionRatio: 1,
+				RouteLineBillingMode: model.RouteLineBillingModeRatio,
+			},
+			ResponsesUsageInfo: &relaycommon.ResponsesUsageInfo{
+				BuiltInTools: map[string]*relaycommon.BuildInToolInfo{
+					dto.BuildInToolWebSearchPreview: {CallCount: 1},
+					dto.BuildInToolFileSearch:       {CallCount: 1},
+				},
+			},
+		}
+		// Input 100 + text output 3*2 + audio output 2*3, plus both searches.
+		quota, details, _, _ := calculateAudioConsumeQuota(ctx, info, usage)
+		assert.Equal(t, 224+5000+1250, quota)
+		other := make(map[string]any)
+		details.addToolCallLogInfo(other)
+		assert.Equal(t, 1, other["web_search_call_count"])
+		assert.Equal(t, 1, other["file_search_call_count"])
+
+		expr := `tier("base",p*2+c*4+ao*6)`
+		info.PriceData.RouteLineBillingMode = model.RouteLineBillingModeExpression
+		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+			BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
+			GroupRatio: 1, QuotaPerUnit: common.QuotaPerUnit,
+		}
+		quota, _, _, tiered := calculateAudioConsumeQuota(ctx, info, usage)
+		require.True(t, tiered)
+		assert.Equal(t, 112+5000+1250, quota)
+
+		info.TieredBillingSnapshot = nil
+		info.PriceData.RouteLineBillingMode = model.RouteLineBillingModePerRequest
+		info.PriceData.UsePrice = true
+		info.PriceData.ModelPrice = 0.065
+		quota, _, _, _ = calculateAudioConsumeQuota(ctx, info, usage)
+		assert.Equal(t, 32500, quota)
+	})
+
+	t.Run("explicit zero usage settles zero", func(t *testing.T) {
+		relayInfo := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			PriceData: types.PriceData{
+				UsePrice:             true,
+				ModelPrice:           0.065,
+				GroupRatioInfo:       types.GroupRatioInfo{GroupRatio: 1},
+				RouteLineBillingMode: model.RouteLineBillingModePerRequest,
+			},
+			StartTime: time.Now(),
+		}
+		quota, _, _, _ := calculateAudioConsumeQuota(ctx, relayInfo, &dto.Usage{})
+		assert.Zero(t, quota)
+	})
+}
+
+func TestResponsesTotalOnlyAndBuiltInToolBillingParity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("resolved total_tokens=105 settles across ratio, expression and per-request while explicit 0/0 stays 0", func(t *testing.T) {
+		var onlyTotal dto.ResponsesUsage
+		require.NoError(t, common.UnmarshalJsonStr(`{"total_tokens":105}`, &onlyTotal))
+		usage, usedFallback := onlyTotal.ToUsageWithFallback(100, 5)
+		require.True(t, usedFallback)
+		require.Equal(t, 100, usage.PromptTokens)
+		require.Equal(t, 5, usage.CompletionTokens)
+		require.Equal(t, 105, usage.TotalTokens)
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ratioInfo := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			PriceData: types.PriceData{
+				ModelRatio:      2,
+				CompletionRatio: 2,
+				GroupRatioInfo:  types.GroupRatioInfo{GroupRatio: 1},
+			},
+			StartTime: time.Now(),
+		}
+		assert.Equal(t, 220, calculateTextQuotaSummary(ctx, ratioInfo, usage).Quota)
+
+		perReqInfo := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			PriceData: types.PriceData{
+				UsePrice:             true,
+				ModelPrice:           0.065,
+				GroupRatioInfo:       types.GroupRatioInfo{GroupRatio: 1},
+				RouteLineBillingMode: model.RouteLineBillingModePerRequest,
+				RouteLinePrice:       0.065,
+			},
+			StartTime: time.Now(),
+		}
+		assert.Equal(t, 32500, calculateTextQuotaSummary(ctx, perReqInfo, usage).Quota)
+
+		// Explicit 0/0 keeps existing zero-usage policy.
+		var explicitZero dto.ResponsesUsage
+		require.NoError(t, common.UnmarshalJsonStr(`{"input_tokens":0,"output_tokens":0}`, &explicitZero))
+		zeroUsage, zeroFallback := explicitZero.ToUsageWithFallback(100, 5)
+		require.False(t, zeroFallback)
+		assert.Zero(t, calculateTextQuotaSummary(ctx, perReqInfo, zeroUsage).Quota)
+	})
+
+	t.Run("built-in web_search_call settles 5220 on base 220, 220 without call, 32500 on per-request", func(t *testing.T) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		usage := &dto.Usage{PromptTokens: 100, CompletionTokens: 5, TotalTokens: 105}
+
+		ratioNoCall := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			PriceData: types.PriceData{
+				ModelRatio:      2,
+				CompletionRatio: 2,
+				GroupRatioInfo:  types.GroupRatioInfo{GroupRatio: 1},
+			},
+			ResponsesUsageInfo: &relaycommon.ResponsesUsageInfo{
+				BuiltInTools: map[string]*relaycommon.BuildInToolInfo{
+					dto.BuildInToolWebSearchPreview: {ToolName: dto.BuildInToolWebSearchPreview, CallCount: 0},
+				},
+			},
+			StartTime: time.Now(),
+		}
+		assert.Equal(t, 220, calculateTextQuotaSummary(ctx, ratioNoCall, usage).Quota)
+
+		ratioWithCall := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			PriceData: types.PriceData{
+				ModelRatio:      2,
+				CompletionRatio: 2,
+				GroupRatioInfo:  types.GroupRatioInfo{GroupRatio: 1},
+			},
+			ResponsesUsageInfo: &relaycommon.ResponsesUsageInfo{
+				BuiltInTools: map[string]*relaycommon.BuildInToolInfo{
+					dto.BuildInToolWebSearchPreview: {ToolName: dto.BuildInToolWebSearchPreview, CallCount: 1},
+				},
+			},
+			StartTime: time.Now(),
+		}
+		assert.Equal(t, 5220, calculateTextQuotaSummary(ctx, ratioWithCall, usage).Quota)
+
+		perReqWithCall := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			PriceData: types.PriceData{
+				UsePrice:             true,
+				ModelPrice:           0.065,
+				GroupRatioInfo:       types.GroupRatioInfo{GroupRatio: 1},
+				RouteLineBillingMode: model.RouteLineBillingModePerRequest,
+				RouteLinePrice:       0.065,
+			},
+			ResponsesUsageInfo: &relaycommon.ResponsesUsageInfo{
+				BuiltInTools: map[string]*relaycommon.BuildInToolInfo{
+					dto.BuildInToolWebSearchPreview: {ToolName: dto.BuildInToolWebSearchPreview, CallCount: 1},
+				},
+			},
+			StartTime: time.Now(),
+		}
+		assert.Equal(t, 32500, calculateTextQuotaSummary(ctx, perReqWithCall, usage).Quota)
+	})
 }

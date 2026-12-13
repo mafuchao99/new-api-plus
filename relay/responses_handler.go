@@ -163,26 +163,25 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 
 	usageDto := usage.(*dto.Usage)
 	if info.RelayMode == relayconstant.RelayModeResponsesCompact {
-		originModelName := info.OriginModelName
-		originPriceData := info.PriceData
-
+		// Compact mapping can change the pricing mode. Only swap pricing fields:
+		// the billing session updates subscription balances on the original info.
+		price, snapshot, input := info.PriceData, info.TieredBillingSnapshot, info.BillingRequestInput
+		defer func() {
+			info.PriceData, info.TieredBillingSnapshot, info.BillingRequestInput = price, snapshot, input
+		}()
+		info.TieredBillingSnapshot, info.BillingRequestInput = nil, nil
 		_, err := helper.ModelPriceHelper(c, info, info.GetEstimatePromptTokens(), &types.TokenCountMeta{})
 		if err != nil {
-			info.OriginModelName = originModelName
-			info.PriceData = originPriceData
 			return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithSkipRetry(), types.ErrOptionWithStatusCode(http.StatusBadRequest))
 		}
-		service.PostTextConsumeQuota(c, info, usageDto, nil)
-
-		info.OriginModelName = originModelName
-		info.PriceData = originPriceData
+		consumeResponsesUsage(c, info, usageDto)
 		return nil
 	}
 
 	if strings.HasPrefix(info.OriginModelName, "gpt-4o-audio") {
 		service.PostAudioConsumeQuota(c, info, usageDto, "")
 	} else {
-		service.PostTextConsumeQuota(c, info, usageDto, nil)
+		consumeResponsesUsage(c, info, usageDto)
 	}
 	return nil
 }

@@ -26,18 +26,30 @@ import (
 )
 
 type TokenDetails struct {
-	TextTokens  int
-	AudioTokens int
+	TextTokens          int
+	AudioTokens         int
+	CachedTokens        int
+	CacheCreationTokens int
+	ImageTokens         int
+	ImageExcluded       bool
 }
 
 type QuotaInfo struct {
-	InputDetails  TokenDetails
-	OutputDetails TokenDetails
-	ModelName     string
-	UsePrice      bool
-	ModelPrice    float64
-	ModelRatio    float64
-	GroupRatio    float64
+	toolCallSummary
+	InputDetails         TokenDetails
+	OutputDetails        TokenDetails
+	ModelName            string
+	UsePrice             bool
+	ModelPrice           float64
+	ModelRatio           float64
+	GroupRatio           float64
+	CompletionRatio      float64
+	AudioRatio           float64
+	AudioCompletionRatio float64
+	CacheRatio           float64
+	CacheCreationRatio   float64
+	ImageRatio           float64
+	OtherRatios          map[string]float64
 }
 
 func hasCustomModelRatio(modelName string, currentRatio float64) bool {
@@ -54,30 +66,78 @@ func calculateAudioQuota(info QuotaInfo) (int, *common.QuotaClamp) {
 		quotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
 		groupRatio := decimal.NewFromFloat(info.GroupRatio)
 
-		quota := modelPrice.Mul(quotaPerUnit).Mul(groupRatio)
+		quota := modelPrice.Mul(quotaPerUnit).Mul(groupRatio).Add(info.ToolCallSurchargeQuota)
+		for _, otherRatio := range info.OtherRatios {
+			quota = quota.Mul(decimal.NewFromFloat(otherRatio))
+		}
 		return common.QuotaFromDecimalChecked(quota)
 	}
 
-	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(info.ModelName))
-	audioRatio := decimal.NewFromFloat(ratio_setting.GetAudioRatio(info.ModelName))
-	audioCompletionRatio := decimal.NewFromFloat(ratio_setting.GetAudioCompletionRatio(info.ModelName))
+	completionRatio := decimal.NewFromFloat(info.CompletionRatio)
+	audioRatio := decimal.NewFromFloat(info.AudioRatio)
+	audioCompletionRatio := decimal.NewFromFloat(info.AudioCompletionRatio)
+	cacheRatio := decimal.NewFromFloat(info.CacheRatio)
+	cacheCreationRatio := decimal.NewFromFloat(info.CacheCreationRatio)
+	imageRatio := decimal.NewFromFloat(info.ImageRatio)
 
 	groupRatio := decimal.NewFromFloat(info.GroupRatio)
 	modelRatio := decimal.NewFromFloat(info.ModelRatio)
 	ratio := groupRatio.Mul(modelRatio)
 
-	inputTextTokens := decimal.NewFromInt(int64(info.InputDetails.TextTokens))
-	outputTextTokens := decimal.NewFromInt(int64(info.OutputDetails.TextTokens))
-	inputAudioTokens := decimal.NewFromInt(int64(info.InputDetails.AudioTokens))
-	outputAudioTokens := decimal.NewFromInt(int64(info.OutputDetails.AudioTokens))
+	inputTextTokens := max(0, info.InputDetails.TextTokens)
+	outputTextTokens := max(0, info.OutputDetails.TextTokens)
+	inputAudioTokens := max(0, info.InputDetails.AudioTokens)
+	outputAudioTokens := max(0, info.OutputDetails.AudioTokens)
+	cachedTokens := max(0, info.InputDetails.CachedTokens)
+	cacheCreationTokens := max(0, info.InputDetails.CacheCreationTokens)
+	imageTokens := max(0, info.InputDetails.ImageTokens)
+
+	// Avoid double counting cache/image tokens when audio input accounts for
+	// part or all of the prompt.
+	if inputAudioTokens > 0 {
+		rem := inputTextTokens
+		if !info.InputDetails.ImageExcluded {
+			if imageTokens > rem {
+				imageTokens = rem
+			}
+			rem -= imageTokens
+		}
+		if cachedTokens > rem {
+			cachedTokens = rem
+		}
+		rem -= cachedTokens
+		if cacheCreationTokens > rem {
+			cacheCreationTokens = rem
+		}
+	}
+
+	baseInputTextTokens := inputTextTokens - cachedTokens - cacheCreationTokens
+	if !info.InputDetails.ImageExcluded {
+		baseInputTextTokens -= imageTokens
+	}
+	if baseInputTextTokens < 0 {
+		baseInputTextTokens = 0
+	}
 
 	quota := decimal.Zero
-	quota = quota.Add(inputTextTokens)
-	quota = quota.Add(outputTextTokens.Mul(completionRatio))
-	quota = quota.Add(inputAudioTokens.Mul(audioRatio))
-	quota = quota.Add(outputAudioTokens.Mul(audioRatio).Mul(audioCompletionRatio))
+	quota = quota.Add(decimal.NewFromInt(int64(baseInputTextTokens)))
+	if cachedTokens > 0 {
+		quota = quota.Add(decimal.NewFromInt(int64(cachedTokens)).Mul(cacheRatio))
+	}
+	if cacheCreationTokens > 0 {
+		quota = quota.Add(decimal.NewFromInt(int64(cacheCreationTokens)).Mul(cacheCreationRatio))
+	}
+	if imageTokens > 0 {
+		quota = quota.Add(decimal.NewFromInt(int64(imageTokens)).Mul(imageRatio))
+	}
+	quota = quota.Add(decimal.NewFromInt(int64(outputTextTokens)).Mul(completionRatio))
+	quota = quota.Add(decimal.NewFromInt(int64(inputAudioTokens)).Mul(audioRatio))
+	quota = quota.Add(decimal.NewFromInt(int64(outputAudioTokens)).Mul(audioRatio).Mul(audioCompletionRatio))
 
-	quota = quota.Mul(ratio)
+	quota = quota.Mul(ratio).Add(info.ToolCallSurchargeQuota)
+	for _, otherRatio := range info.OtherRatios {
+		quota = quota.Mul(decimal.NewFromFloat(otherRatio))
+	}
 
 	// If ratio is not zero and quota is less than or equal to zero, set quota to 1
 	if !ratio.IsZero() && quota.LessThanOrEqual(decimal.Zero) {
@@ -85,6 +145,89 @@ func calculateAudioQuota(info QuotaInfo) (int, *common.QuotaClamp) {
 	}
 
 	return common.QuotaFromDecimalChecked(quota)
+}
+
+func buildAudioQuotaInfo(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) QuotaInfo {
+	if usage == nil {
+		usage = &dto.Usage{}
+	}
+	modelName := relayInfo.OriginModelName
+	promptTokens := max(0, usage.PromptTokens)
+	completionTokens := max(0, usage.CompletionTokens)
+	audioInputTokens := max(0, usage.PromptTokensDetails.AudioTokens)
+	audioOutTokens := max(0, usage.CompletionTokenDetails.AudioTokens)
+	imageTokens := max(0, usage.PromptTokensDetails.ImageTokens)
+
+	textInputTokens := max(0, usage.PromptTokensDetails.TextTokens)
+	imageExcluded := false
+	if textInputTokens == 0 && promptTokens > audioInputTokens {
+		textInputTokens = promptTokens - audioInputTokens
+	} else if textInputTokens > 0 && imageTokens > 0 && textInputTokens+audioInputTokens+imageTokens <= promptTokens {
+		imageExcluded = true
+	}
+
+	textOutTokens := max(0, usage.CompletionTokenDetails.TextTokens)
+	if textOutTokens == 0 && completionTokens > audioOutTokens {
+		textOutTokens = completionTokens - audioOutTokens
+	}
+
+	return QuotaInfo{
+		InputDetails: TokenDetails{
+			TextTokens:          textInputTokens,
+			AudioTokens:         audioInputTokens,
+			CachedTokens:        max(0, usage.PromptTokensDetails.CachedTokens),
+			CacheCreationTokens: usage.PromptTokensDetails.CacheCreationTokensTotal(),
+			ImageTokens:         imageTokens,
+			ImageExcluded:       imageExcluded,
+		},
+		OutputDetails: TokenDetails{
+			TextTokens:  textOutTokens,
+			AudioTokens: audioOutTokens,
+		},
+		ModelName:            modelName,
+		UsePrice:             relayInfo.PriceData.UsePrice,
+		ModelPrice:           relayInfo.PriceData.ModelPrice,
+		ModelRatio:           relayInfo.PriceData.ModelRatio,
+		GroupRatio:           relayInfo.PriceData.GroupRatioInfo.GroupRatio,
+		CompletionRatio:      relayInfo.PriceData.CompletionRatio,
+		AudioRatio:           relayInfo.PriceData.AudioRatio,
+		AudioCompletionRatio: relayInfo.PriceData.AudioCompletionRatio,
+		CacheRatio:           relayInfo.PriceData.CacheRatio,
+		CacheCreationRatio:   relayInfo.PriceData.CacheCreationRatio,
+		ImageRatio:           relayInfo.PriceData.ImageRatio,
+		OtherRatios:          relayInfo.PriceData.OtherRatios,
+	}
+}
+
+func calculateAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage) (int, QuotaInfo, *billingexpr.TieredResult, bool) {
+	if usage == nil {
+		usage = &dto.Usage{}
+	}
+	var tieredUsedVars map[string]bool
+	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
+		tieredUsedVars = billingexpr.UsedVars(snap.ExprString)
+	}
+	quotaInfo := buildAudioQuotaInfo(relayInfo, usage)
+	if relayInfo.ResponsesUsageInfo != nil {
+		quotaInfo.ToolCallSurchargeQuota = calculateToolCallSurcharge(ctx, relayInfo, &quotaInfo.toolCallSummary)
+	}
+	tieredOk, quota, tieredResult := TryTieredSettle(relayInfo, BuildTieredTokenParams(usage, false, tieredUsedVars))
+	if tieredOk {
+		quota = composeTieredQuota(relayInfo, quotaInfo.toolCallSummary, quota, tieredResult)
+	} else {
+		var clamp *common.QuotaClamp
+		quota, clamp = calculateAudioQuota(quotaInfo)
+		noteQuotaClamp(relayInfo, clamp)
+	}
+
+	totalTokens := usage.PromptTokens + usage.CompletionTokens
+	if totalTokens == 0 {
+		totalTokens = usage.TotalTokens
+	}
+	if totalTokens == 0 {
+		quota = 0
+	}
+	return quota, quotaInfo, tieredResult, tieredOk
 }
 
 func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) error {
@@ -131,10 +274,13 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 			TextTokens:  textOutTokens,
 			AudioTokens: audioOutTokens,
 		},
-		ModelName:  modelName,
-		UsePrice:   relayInfo.UsePrice,
-		ModelRatio: modelRatio,
-		GroupRatio: actualGroupRatio,
+		ModelName:            modelName,
+		UsePrice:             relayInfo.UsePrice,
+		ModelRatio:           modelRatio,
+		GroupRatio:           actualGroupRatio,
+		CompletionRatio:      ratio_setting.GetCompletionRatio(modelName),
+		AudioRatio:           ratio_setting.GetAudioRatio(modelName),
+		AudioCompletionRatio: ratio_setting.GetAudioCompletionRatio(modelName),
 	}
 
 	quota, clamp := calculateAudioQuota(quotaInfo)
@@ -177,9 +323,9 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	audioOutTokens := usage.OutputTokenDetails.AudioTokens
 
 	tokenName := ctx.GetString("token_name")
-	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(modelName))
-	audioRatio := decimal.NewFromFloat(ratio_setting.GetAudioRatio(relayInfo.OriginModelName))
-	audioCompletionRatio := decimal.NewFromFloat(ratio_setting.GetAudioCompletionRatio(modelName))
+	completionRatio := ratio_setting.GetCompletionRatio(modelName)
+	audioRatio := ratio_setting.GetAudioRatio(modelName)
+	audioCompletionRatio := ratio_setting.GetAudioCompletionRatio(modelName)
 
 	modelRatio := relayInfo.PriceData.ModelRatio
 	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
@@ -195,23 +341,28 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 			TextTokens:  textOutTokens,
 			AudioTokens: audioOutTokens,
 		},
-		ModelName:  modelName,
-		UsePrice:   usePrice,
-		ModelRatio: modelRatio,
-		GroupRatio: groupRatio,
+		ModelName:            modelName,
+		UsePrice:             usePrice,
+		ModelPrice:           modelPrice,
+		ModelRatio:           modelRatio,
+		GroupRatio:           groupRatio,
+		CompletionRatio:      completionRatio,
+		AudioRatio:           audioRatio,
+		AudioCompletionRatio: audioCompletionRatio,
 	}
 
-	quota, clamp := calculateAudioQuota(quotaInfo)
-	noteQuotaClamp(relayInfo, clamp)
-	if tieredOk {
-		quota = tieredQuota
+	quota := tieredQuota
+	if !tieredOk {
+		var clamp *common.QuotaClamp
+		quota, clamp = calculateAudioQuota(quotaInfo)
+		noteQuotaClamp(relayInfo, clamp)
 	}
 
 	totalTokens := usage.TotalTokens
 	var logContent string
 	if !usePrice {
 		logContent = fmt.Sprintf("模型倍率 %.2f，补全倍率 %.2f，音频倍率 %.2f，音频补全倍率 %.2f，分组倍率 %.2f",
-			modelRatio, completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), groupRatio)
+			modelRatio, completionRatio, audioRatio, audioCompletionRatio, groupRatio)
 	} else {
 		logContent = fmt.Sprintf("模型价格 %.2f，分组倍率 %.2f", modelPrice, groupRatio)
 	}
@@ -238,7 +389,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		logContent += ", " + extraContent
 	}
 	other := GenerateWssOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
-		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
+		completionRatio, audioRatio, audioCompletionRatio, modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
@@ -281,60 +432,26 @@ func CalcOpenRouterCacheCreateTokens(usage dto.Usage, priceData types.PriceData)
 }
 
 func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent string) {
-
-	var tieredUsedVars map[string]bool
-	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
-		tieredUsedVars = billingexpr.UsedVars(snap.ExprString)
+	if usage == nil {
+		usage = &dto.Usage{}
 	}
-	var tieredResult *billingexpr.TieredResult
-	tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, BuildTieredTokenParams(usage, false, tieredUsedVars))
-	if tieredOk {
-		tieredResult = tieredRes
-	}
-
 	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
-	textInputTokens := usage.PromptTokensDetails.TextTokens
-	textOutTokens := usage.CompletionTokenDetails.TextTokens
-
-	audioInputTokens := usage.PromptTokensDetails.AudioTokens
-	audioOutTokens := usage.CompletionTokenDetails.AudioTokens
-
 	tokenName := ctx.GetString("token_name")
-	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(relayInfo.OriginModelName))
-	audioRatio := decimal.NewFromFloat(ratio_setting.GetAudioRatio(relayInfo.OriginModelName))
-	audioCompletionRatio := decimal.NewFromFloat(ratio_setting.GetAudioCompletionRatio(relayInfo.OriginModelName))
 
-	modelRatio := relayInfo.PriceData.ModelRatio
-	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
-	modelPrice := relayInfo.PriceData.ModelPrice
-	usePrice := relayInfo.PriceData.UsePrice
+	quota, quotaInfo, tieredResult, _ := calculateAudioConsumeQuota(ctx, relayInfo, usage)
+	modelRatio := quotaInfo.ModelRatio
+	groupRatio := quotaInfo.GroupRatio
+	modelPrice := quotaInfo.ModelPrice
+	usePrice := quotaInfo.UsePrice
 
-	quotaInfo := QuotaInfo{
-		InputDetails: TokenDetails{
-			TextTokens:  textInputTokens,
-			AudioTokens: audioInputTokens,
-		},
-		OutputDetails: TokenDetails{
-			TextTokens:  textOutTokens,
-			AudioTokens: audioOutTokens,
-		},
-		ModelName:  relayInfo.OriginModelName,
-		UsePrice:   usePrice,
-		ModelRatio: modelRatio,
-		GroupRatio: groupRatio,
+	totalTokens := usage.PromptTokens + usage.CompletionTokens
+	if totalTokens == 0 {
+		totalTokens = usage.TotalTokens
 	}
-
-	quota, clamp := calculateAudioQuota(quotaInfo)
-	noteQuotaClamp(relayInfo, clamp)
-	if tieredOk {
-		quota = tieredQuota
-	}
-
-	totalTokens := usage.TotalTokens
 	var logContent string
 	if !usePrice {
 		logContent = fmt.Sprintf("模型倍率 %.2f，补全倍率 %.2f，音频倍率 %.2f，音频补全倍率 %.2f，分组倍率 %.2f",
-			modelRatio, completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), groupRatio)
+			modelRatio, quotaInfo.CompletionRatio, quotaInfo.AudioRatio, quotaInfo.AudioCompletionRatio, groupRatio)
 	} else {
 		logContent = fmt.Sprintf("模型价格 %.2f，分组倍率 %.2f", modelPrice, groupRatio)
 	}
@@ -360,8 +477,21 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	if extraContent != "" {
 		logContent += ", " + extraContent
 	}
-	other := GenerateAudioOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
-		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
+	logUsage := *usage
+	logUsage.PromptTokensDetails.TextTokens = quotaInfo.InputDetails.TextTokens
+	logUsage.CompletionTokenDetails.TextTokens = quotaInfo.OutputDetails.TextTokens
+	other := GenerateAudioOtherInfo(ctx, relayInfo, &logUsage, modelRatio, groupRatio,
+		quotaInfo.CompletionRatio, quotaInfo.AudioRatio, quotaInfo.AudioCompletionRatio, modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
+	quotaInfo.addToolCallLogInfo(other)
+	if quotaInfo.InputDetails.CachedTokens > 0 {
+		other["cache_tokens"] = quotaInfo.InputDetails.CachedTokens
+		other["cache_ratio"] = quotaInfo.CacheRatio
+	}
+	if quotaInfo.InputDetails.CacheCreationTokens > 0 {
+		other["cache_creation_tokens"] = quotaInfo.InputDetails.CacheCreationTokens
+		other["cache_creation_ratio"] = quotaInfo.CacheCreationRatio
+		other["cache_write_tokens"] = quotaInfo.InputDetails.CacheCreationTokens
+	}
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
