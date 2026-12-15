@@ -245,3 +245,25 @@ func TestResponsesResponseToChatCompletionsMixedOutputAndCacheWriteUsage(t *test
 		}
 	})
 }
+
+func TestCustomToolChatResponsesRoundTrip(t *testing.T) {
+	var chat dto.GeneralOpenAIRequest
+	require.NoError(t, common.UnmarshalJsonStr(`{"model":"gpt-6.3-astra",
+    "tools":[{"type":"custom","custom":{"name":"exec","format":{"type":"text"}}}],
+    "tool_choice":{"type":"custom","custom":{"name":"exec"}},
+    "messages":[{"role":"assistant","tool_calls":[{"id":"a","type":"custom","custom":{"name":"exec","input":"text('测试')"}}]},
+    {"role":"tool","tool_call_id":"a","content":"done"}]}`, &chat))
+	assert.Contains(t, chat.GetTokenCountMeta().CombineText, "text('测试')")
+	req, err := ChatCompletionsRequestToResponsesRequest(&chat)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"type":"custom","name":"exec","format":{"type":"text"}}]`, string(req.Tools))
+	assert.JSONEq(t, `{"type":"custom","name":"exec"}`, string(req.ToolChoice))
+	assert.JSONEq(t, `[{"role":"assistant","content":""},{"type":"custom_tool_call","call_id":"a","name":"exec","input":"text('测试')"},{"type":"custom_tool_call_output","call_id":"a","output":"done"}]`, string(req.Input))
+	var response dto.OpenAIResponsesResponse
+	require.NoError(t, common.UnmarshalJsonStr(`{"output":[{"type":"custom_tool_call","call_id":"a","name":"exec","input":"text('测试')"}]}`, &response))
+	out, _, err := ResponsesResponseToChatCompletionsResponse(&response, "chat-1")
+	require.NoError(t, err)
+	require.Len(t, out.Choices, 1)
+	assert.Equal(t, "tool_calls", out.Choices[0].FinishReason)
+	assert.JSONEq(t, string(chat.Messages[0].ToolCalls), string(out.Choices[0].Message.ToolCalls))
+}

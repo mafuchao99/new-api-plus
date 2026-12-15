@@ -27,14 +27,16 @@ func OaiResponsesCompactionHandlerWithInfo(c *gin.Context, info *relaycommon.Rel
 	}
 
 	var compactResp dto.OpenAIResponsesCompactionResponse
-	if err := common.Unmarshal(responseBody, &compactResp); err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	if err := decodeResponsesPayload(responseBody, &compactResp); err != nil {
+		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 	}
 	if apiErr := responsesObjectError(common.JsonRawMessageToString(compactResp.Status), compactResp.GetOpenAIError(), resp.StatusCode); apiErr != nil {
 		return nil, apiErr
 	}
 
-	service.IOCopyBytesGracefully(c, resp, responseBody)
+	if err := service.IOCopyBytesGracefully(c, resp, responseBody); err != nil {
+		return compactResp.Usage.ToUsage(), responsesWriteError(c, err)
+	}
 
 	outputText := ""
 	if !compactResp.Usage.HasCounts() {

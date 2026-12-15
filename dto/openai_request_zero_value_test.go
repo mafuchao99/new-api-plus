@@ -156,3 +156,29 @@ func TestGeneralOpenAIRequestGetSystemRoleName(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesToolHistoryTokenInput(t *testing.T) {
+	req := &OpenAIResponsesRequest{Input: []byte(`[
+        {"role":"user","content":"go"},
+        {"type":"custom_tool_call","name":"exec","input":"text('测试')"},
+        {"type":"custom_tool_call_output","output":"tool result"},
+        {"type":"function_call","name":"run","arguments":"{\"x\":42}"},
+        {"type":"function_call_output","output":[{"type":"input_text","text":"other result"}]}
+    ]`)}
+	require.Equal(t, "go\nexec\ntext('测试')\ntool result\nrun\n{\"x\":42}\nother result", req.GetTokenCountMeta().CombineText)
+}
+
+func TestResponsesRejectsFilteredToolChoice(t *testing.T) {
+	for _, choice := range []string{`{"type":"image_generation"}`, `"required"`, `{"type":"allowed_tools","tools":[{"type":"image_generation"}]}`} {
+		body := []byte(`{"tools":[{"type":"image_generation"}],"tool_choice":` + choice + `}`)
+		var req OpenAIResponsesRequest
+		require.NoError(t, common.Unmarshal(body, &req))
+		require.ErrorContains(t, req.RemoveImageGenerationTool(), "image_generation")
+		_, _, err := RemoveImageGenerationToolFromResponsesJSON(body)
+		require.ErrorContains(t, err, "image_generation")
+	}
+	req := &OpenAIResponsesRequest{Tools: []byte(`[{"type":"image_generation"},{"type":"custom","name":"exec"}]`), ToolChoice: []byte(`"required"`)}
+	require.NoError(t, req.RemoveImageGenerationTool())
+	require.JSONEq(t, `[{"type":"custom","name":"exec"}]`, string(req.Tools))
+	require.Equal(t, `"required"`, string(req.ToolChoice))
+}

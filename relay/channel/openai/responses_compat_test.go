@@ -273,6 +273,12 @@ func TestResponsesNonStreamFailure(t *testing.T) {
 		checkCompact bool
 	}{
 		{
+			name:         "invalid UTF-8 in tool input",
+			body:         `{"output":[{"type":"custom_tool_call","input":"` + "\xff" + `"}]}`,
+			wantMessage:  "invalid UTF-8",
+			checkCompact: true,
+		},
+		{
 			name:         "error without type on http 200",
 			body:         `{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"upstream failed"}}`,
 			wantMessage:  "upstream failed",

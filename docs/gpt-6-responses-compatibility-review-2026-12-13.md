@@ -6,9 +6,21 @@
 - 第三轮审查基线为 `fb38dc77064df7246a05f8dc2aeb3b4e2025c9b7`，重点复核第 11–18 项的修复及跨协议、多轮和参数覆盖场景。
 - 第四轮审查基线为 `4df370afc6d2050663e8ea6baeba7bf3551c2757`，复核第 19–28 项，补测终止事件顺序、缓存字段变体和带条件的参数覆盖。
 - 第五轮审查基线为 `31e941c6eaf7c065b4ce1bbd504e1cab913979c8`，沿线路定价、用量转换和最终结算复核倍率、按次与表达式计费。
+- 第六轮审查基线为 `b690f275a1d06dc1fa80fb4932b61c1fd51a1266`，2026-12-15 复核 Codex 工具调用、异常断流、计费回退与协议转换。
 - 对照版本为 [sub2api v0.2.29](https://github.com/Wei-Shaw/sub2api/tree/v0.2.29)，提交为 `b0d97176144fddc6e860a011bb43e10397650165`。
 
 ## 复审结论
+
+**第六轮第 44–53 项已完成本地修复和回归。** [第六轮 Codex 工具调用完整性修复记录](#第六轮-codex-工具调用完整性修复记录)列出了复现输入、修复方式、计费变化及复跑命令。常规长脚本经本地模拟的 Codex 与 OpenAI 线路均可完整转发。已复现的丢帧、截断和转换问题不足以证明线上 `exec` 尾部出现额外字符的来源。
+
+| 编号 | 影响范围 | 修复后行为 |
+| --- | --- | --- |
+| 44–46 | 原生和转换后的 Responses 流 | 异常结束、坏帧和写入失败向调用方报错。多行 SSE 组装后再解析 |
+| 47–48 | 本地用量估算 | 同一调用的脚本只计一次，历史调用参数与执行结果参与输入估算 |
+| 49–51 | Chat、Messages 经 Responses 转换 | 补齐最终帧参数并按调用去重。Chat 保留自定义工具，无法表达该类型的目标协议明确报错 |
+| 52–53 | 请求过滤 | 保留大整数。图片工具被移除后，无法满足的工具选择在本地返回 400 |
+
+### 第五轮结论
 
 **第五轮第 40–43 项已修复。** 同一组 172 个本地线路计费场景，基线通过 92 个，修复后全部通过。下表中的额度来自固定测试配置。计算过程、Compact 换价、空流和失败请求的处理见[第五轮线路计费修复记录](#第五轮线路计费修复记录)。
 
@@ -1426,3 +1438,124 @@ go test -count=1 -run 'Test(CalculateAudioConsumeQuotaFixedPriceAndMixedUsage|Re
 ```
 
 全量 `go test -count=1 ./...` 通过，覆盖 28 个有测试的包。`go build ./...`、相关包的 `go vet` 和 `git diff --check` 通过。定向 `go test -race` 覆盖 `dto`、`relay`、`relay/helper`、`relay/channel/openai`、`service`、`controller` 以及独立验收场景，修复 Compact 并发读写后通过。未请求真实供应商，未对生产钱包或订阅执行扣款，也未核验供应商账单。
+
+## 第六轮 Codex 工具调用完整性修复记录
+
+### 范围与线上反馈
+
+本轮在 `b690f275` 上使用本地 HTTP 模拟上游，经过参数校验、渠道适配、请求发送、流式解析和模拟计费会话。用例中出现的模型名仅用于选择代码路径。测试没有调用真实模型、执行模型脚本、操作生产余额或修改 `code_mode_host`。
+
+- **原生路径。** Codex 的 `/v1/responses` 由 [Codex 适配器](../relay/channel/codex/adaptor.go)转入 [Responses 处理器](../relay/channel/openai/relay_responses.go)。正常事件继续转发原始 JSON，工具状态用于检查一致性及回退估算。非流式响应保留原始响应体。
+- **转换路径。** Chat Completions 或 Messages 自动转到 Responses 时，由[转换处理器](../relay/channel/openai/chat_via_responses.go)重新构造目标格式。第 49–51 项是这条路径的兼容问题，不能直接用来解释原生 Codex 的故障。
+- **线上证据。** 有用户反馈 `gpt-6.2-sol` 的 `exec` 脚本末尾出现异常字符并报 `SyntaxError`。本地项目日志只到 2026-11-08，未找到对应失败请求。测试没有复现网关给正常脚本追加字符的行为。关闭客户端工具宿主后 MCP 调用减少，也不能据此判断异常字符由模型、上游代理、本站还是客户端产生。
+
+正常对照使用含中文、换行、引号及 emoji 的长脚本，和普通函数调用交错返回。将响应按 8,071 字节分批写入，单个事件超过 64 KiB。模拟 Codex 渠道的 `gpt-6.3-astra`、`gpt-6.2-sol` 以及 OpenAI 渠道的 `gpt-6.3-astra` 三组都逐一比对了 8 个事件的 JSON 内容，修复前后均一致。还核对了历史调用及结果、MCP 定义、`parallel_tool_calls=false`、`tool_choice`、`prompt_cache_key` 与非流式响应体。
+
+### 44 断流与成功结算混淆
+
+**复现。** 先返回 `response.output_item.added`，再返回参数前缀 `{"x":`。分别让上游直接关闭连接、声明比实发内容长 99 字节的 `Content-Length`、截断下一帧 JSON，或提前发送 `[DONE]`。原生处理器此前只检查上游显式错误，读取错误可能只进日志。转换路径还会自行生成 `tool_calls` 或 `tool_use` 结束标志。
+
+**修复。** [流结束判断](../relay/channel/openai/responses_tools.go)同时检查扫描结果和终止事件。已收到事件的请求须有 `response.completed`、`response.done` 或 `response.incomplete`。后者仍保留输出长度或内容过滤等原因。超时、客户端断开、读取异常及无法解析的事件走错误分支。保留第五轮只有 `[DONE]` 且没有数据的空流零用量行为。完全没有数据也没有结束标记的 EOF 按中断处理。
+
+**结算边界。** 错误返回保留已读到的上游计数，不用半截输出补估，不应用成功请求的工具附加费。处理器向上返回错误，沿用控制器的失败退款流程。已经发送内容时禁止自动重试，避免同一个工具执行两遍。可写的流发送协议对应的错误事件，已收到上游失败事件时不重复发送。实际扣费和退款仍取决于生产计费会话，本次只核对模拟会话是否进入成功结算。
+
+| 测试输入 | 基线模拟结算 | 修复后 |
+| --- | ---: | --- |
+| 完整终止帧，输入 100、输出 5 | 110 | 110 |
+| 函数参数只有前缀，普通 EOF | 32 | 返回错误，无成功结算 |
+| HTTP 读取出现 `unexpected EOF` | 32 | 返回错误，无成功结算 |
+| 下一条数据的 JSON 被截断 | 32 | 返回错误，无成功结算 |
+| 自定义脚本传输中出现 `unexpected EOF` | 0 | 返回错误，无成功结算 |
+| 上游显式 `response.failed` | 无成功结算 | 保留失败语义 |
+
+本轮模拟输入预估为 24，模型和分组倍率均为 1，输出倍率为 2。表中的 0 代表调用过结算且额度是零，与没有调用成功结算不同。
+
+### 45 SSE 多行工具事件丢失
+
+一次 HTTP 写入分片可以跨越 JSON 内部任意字节。同一 SSE 事件包含多行 `data:` 则是另一种情况，需按[事件流解析规则](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)用换行拼接。例如下列两行共同描述一次完成事件。
+
+```text
+event: response.output_item.done
+data: {"type":"response.output_item.done",
+data: "item":{"type":"custom_tool_call","id":"ct","call_id":"a","name":"exec","input":"text(1)"}}
+
+```
+
+原实现逐行解析，产生两次错误并丢掉整个工具事件，后面的 `response.completed` 仍能通过。[Responses 扫描器](../relay/helper/stream_scanner.go)现按空行分隔事件，支持 CRLF、注释行和省略空行的相邻单行 JSON。多行数据受单事件大小上限约束。回写时为每行保留 `data:` 前缀，客户端按 SSE 规则拼接后能拿到相同 JSON。其他渠道仍沿用逐行处理。无法恢复的损坏事件按第 44 项失败。
+
+### 46 写入或刷新失败仍继续转发
+
+原实现忽略部分 `Write` 和 `Flush` 返回值。测试让脚本增量写入返回 `io.ErrClosedPipe`，基线未交付脚本仍继续发送完成帧。[事件写入](../relay/helper/common.go)现检查写入错误和短写，[刷新处理](../service/http.go)在底层支持 `FlushError` 时获取刷新错误，普通和 Compact 非流式 Responses 也检查响应复制错误。失败时停止后续发送，禁止重放请求或再追加 HTTP JSON 错误体。
+
+回归覆盖写入失败、短写、刷新失败和上游读取失败。三种下游写入异常都不再发送后续完成帧。底层返回成功只能说明本地写入调用成功，无法证明客户端实际收齐或执行了脚本。
+
+### 47 自定义工具脚本未计入输出估算
+
+以前只累计普通函数参数等增量，忽略 `response.custom_tool_call_input.delta` 和 `custom_tool_call.input`。当上游不返回 `usage` 时，约 120 KiB 的脚本在测试配置中只结算了 24 个输入额度。
+
+[工具调用状态](../relay/channel/openai/responses_tools.go)现按调用关联自定义脚本和函数参数，合并增量、参数完成事件、`output_item.done` 及终止帧快照。只拼接缺少的后缀，重复快照不会重复计量。非流式回退也读取工具名和脚本。完整实报计数和明确零值继续优先，缺失分项沿用第 40 项的回退规则。
+
+相同脚本修复后估算输出 43,060 个 token，模拟结算为 `24 + 43060 × 2 = 86144`。这是该样例在项目估算器下的结果，不能当作供应商账单。短脚本回归同时校验增量与多个完整快照合计只计一次。
+
+### 48 多轮工具输入和执行结果漏估
+
+[请求用量提取](../dto/openai_request.go)以前只读取消息的 `content`。现在额外提取 `function_call.arguments`、`custom_tool_call.input`、工具名，以及两类 `*_call_output.output`。结果为内容数组时复用文本、图片和文件的解析规则。Chat 请求在自动转换前也会把历史调用和自定义定义纳入估算。
+
+开启本地 Token 统计，在同一条 `hello` 消息后放入两个工具调用，分别将两段结果从空串增加到各 120,000 个 ASCII 字节。基线两次均估算 1 个 token。修复后空结果为 11，合计 240,000 字节时为 45,012。此变化会影响基于本地估算的预扣与缺失用量回退，完整实报仍按原线路价格结算。启用提示词检查时也会检查新增的文本。
+
+### 49 最终帧补全、迟到的调用标识与冲突
+
+原转换器只根据增量和部分完成事件发出调用。上游只在 `response.completed.response.output` 给完整函数时，客户端收到普通结束标志。若先给 `{"x":` 再在最终帧给 `{"x":42}`，原实现仅交付前缀。缺少 added 事件时还可能先用 `item_id` 发送一次，再用 `call_id` 发送一次。
+
+现按 `call_id`、`item_id` 和 `output_index` 关联同一调用。已有标识优先于终止快照中可能压缩过的数组位置。尚未获得调用身份时暂存参数，最终帧可补出整个调用或缺失后缀。已确认内容不被重复完成帧覆盖。参数前缀冲突、调用身份矛盾或正常完成时函数参数仍为残缺 JSON，会阻止转换器发送成功结束标志。自定义脚本按原始字符串处理，不对 JavaScript 做 JSON 语法判定。
+
+复测仅最终帧、缺尾、缺 added、重复完成帧和交错文本。Chat 与 Messages 均能还原单次 `run({"x":42})`。当已发送内容和最终快照矛盾时，网关无法撤回先前写出的字节，会结束该流并报错。
+
+### 50 Chat 自定义工具双向转换
+
+[Chat 转 Responses](../service/openaicompat/chat_to_responses.go)将 `tools[].custom` 中的名称、描述及格式展开，转换具名工具选择。历史自定义调用保留 `input`，其结果通过相同的 `call_id` 写为 `custom_tool_call_output`。普通函数继续用 `function_call_output`。
+
+[非流式反向转换](../service/openaicompat/responses_to_chat.go)及流式转换返回 `type=custom` 与 `custom.name/input`，不会额外附带空的 `function`。测试用含中文的脚本进行双向转换，核对工具定义、选择、调用 ID、原始脚本及结果类型。当前 Messages 和 Gemini 转换器没有等价的自由文本工具表示，遇到该类型会明确报错，避免悄悄丢掉调用并显示正常结束。原生 Responses 不受此限制。
+
+### 51 Messages 中工具与文本交错
+
+在函数参数 `{"x":` 和 `42}` 之间插入文本 `wait`，原 Messages 转换会提前关闭工具块，再忽略没有重复携带工具名的参数。现在由 [Responses 转换器](../relay/channel/openai/chat_via_responses.go)按发现顺序暂存并行调用，参数完整后再交给 Messages 生成工具块。工具未完成时插入的普通文本可能先于工具块到达。Chat 仍可按增量发送参数。
+
+复测保留文本 `wait` 和完整参数 `{"x":42}`，只出现一次工具名称，结束标志为 `tool_use`。已有并行调用、工具与文本交替、块开始和结束索引配对的测试继续通过。
+
+### 52 过滤无关字段时大整数被改写
+
+请求带有默认移除的 `service_tier` 时，原过滤器将整个请求解码到动态对象，工具 schema 中的 `9007199254740993` 被舍入为 `9007199254740992`。[请求字段过滤器](../relay/common/relay_info.go)现在保留未改动字段的 JSON 原始值，仅对需要处理的 `stream_options` 拆开一层。回归直接比对工具枚举和嵌套选项里的数字原文，避免用浮点比较掩盖精度差异。此保证针对该过滤步骤，不涵盖管理员自行编写的参数覆盖规则。
+
+### 53 图片工具过滤后选择失效
+
+继续保留原有过滤 `image_generation` 的策略。此前工具定义已删除，出站 `tool_choice` 还能指向被删除的图片工具。[请求校验](../relay/helper/valid_request.go)现在对强制选择该工具、允许列表引用该工具，或过滤后无工具可选却仍指定 `required` 的请求返回 HTTP 400，跳过重试和上游调用。透传 JSON 的过滤函数也执行同样校验。若仍有其他工具，普通 `required` 选择保留。
+
+### 第六轮提交前复核
+
+复核时又用以下四类输入检查工具完整性。新增用例先在待提交版本上复现异常，修复后再次运行。对应的[流式与跨协议回归](../relay/channel/openai/responses_integrity_test.go)和[非流式错误回归](../relay/channel/openai/responses_compat_test.go)均已保留。
+
+| 关联项 | 复现条件 | 修复和验证结果 |
+| --- | --- | --- |
+| 45、46 | 在脚本增量的 JSON 字符串中放入非法字节 `0xff`。原生路径会继续转发坏字节，转换路径解码时可能出现 `�` | [Responses 解码](../relay/channel/openai/relay_responses.go)在完整事件组装后、JSON 解码前校验 UTF-8。丢弃损坏事件并返回错误，不发送成功结束标记。非流式 Responses 与 Compact 收到无效字节时在写回前返回 502 |
+| 49、50 | 已收到非空脚本，随后自定义工具完成帧或最终快照明确给出 `input=""` | [工具状态](../relay/channel/openai/responses_tools.go)区分字段缺失与显式空串。空串与非空增量冲突时返回错误。正常 added 帧中的空占位不受影响 |
+| 49、51 | 上游只生成 `{"x":`，并以 `max_output_tokens` 结束。旧转换逻辑可能把这段残缺 JSON 封装成可调用的工具 | Messages 流式和非流式都保留 `max_tokens` 与上游用量 100 输入、5 输出，不生成残缺的 `tool_use`。若上游声明正常完成却给出残缺 JSON，转换器返回错误。Chat 已经发送的增量无法撤回 |
+| 52 | 函数实际返回参数 `{"nested":[9007199254740993]}`。先前只验证了请求过滤，非流式 Messages 及流式和非流式 Gemini 仍可能在转换时舍入为 `9007199254740992` | [输出转换](../service/convert.go)保留嵌套参数的 JSON 数字原文。逐一检查两种目标协议的流式、非流式响应，四种组合均保持原值 |
+
+**故障归因边界。** 注入非法字节可以复现解码替换字符。上游若已经发来合法 UTF-8 编码的异常文本或存在语法错误的 JavaScript，编码检查无法判断脚本是否正确。本地构造的坏字节样例无法证明线上 `gpt-6.2-sol` 报错经过了相同路径。
+
+### 第六轮验证与后续定位
+
+仓库中保留了[流式完整性与异常写入测试](../relay/channel/openai/responses_integrity_test.go)、[多行扫描器测试](../relay/helper/stream_scanner_test.go)、[入口错误码测试](../relay/helper/responses_tools_test.go)、[历史与过滤测试](../dto/openai_request_zero_value_test.go)、[数字精度测试](../relay/common/override_test.go)及[自定义工具往返测试](../service/openaicompat/chat_to_responses_test.go)。独立的模拟 HTTP 上游及记录结算额度的 Go overlay 仅用于本地对照，未加入仓库。
+
+```bash
+go test -count=1 -run 'TestResponses(ToolSnapshotRecovery|CustomToolIntegrity|InterruptedTools|MultilineToolEvent|RejectsCorruptToolInput|IncompleteMessagesTool|ToolArgumentPrecision|NonStreamPartialTool|NonStreamFailure)$' ./relay/channel/openai
+go test -count=1 -run 'TestResponses(ScannerMultilineBoundaries|RejectsUnavailableImageToolBeforeRelay)$' ./relay/helper
+go test -count=1 -run 'TestResponses(ToolHistoryTokenInput|RejectsFilteredToolChoice)$' ./dto
+go test -count=1 -run 'TestRemoveDisabledFieldsPreservesToolNumbers$' ./relay/common
+go test -count=1 -run 'TestCustomToolChatResponsesRoundTrip$' ./service/openaicompat
+```
+
+全量 Go 测试覆盖 28 个有测试的包，构建、相关包静态检查和差异检查通过。竞态检测覆盖 `dto`、`relay`、`relay/helper`、`relay/common`、`relay/channel/openai`、`service`、`service/openaicompat` 和 `controller`。首次检测发现视频轮询测试并发读取正在被 GORM 更新的任务对象，改为启动任务前保存预期 ID，未改动视频轮询业务代码。复跑八个包通过。
+
+若线上再次出现 `SyntaxError`，需要同一失败请求的请求 ID、时间、线路、模型、工具 ID、事件顺序和结束原因。可在受控复现时分别对上游增量拼接值、最终快照、客户端实际收到的脚本计算字节长度及 SHA-256，再比较差异。摘要应针对解码后的脚本内容，避免把 JSON 转义或 SSE 换行误判为内容变化。请勿在日志或工单里直接保存脚本、工具执行结果、密钥或完整会话。本轮没有部署生产采样，也没有修改客户端工具宿主开关。

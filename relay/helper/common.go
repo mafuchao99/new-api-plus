@@ -3,39 +3,21 @@ package helper
 import (
 	"errors"
 	"fmt"
-	"net/http"
+	"io"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
 
-func FlushWriter(c *gin.Context) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("flush panic recovered: %v", r)
-		}
-	}()
-
-	if c == nil || c.Writer == nil {
-		return nil
-	}
-
-	if c.Request != nil && c.Request.Context().Err() != nil {
-		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
-	}
-
-	flusher, ok := c.Writer.(http.Flusher)
-	if !ok {
-		return errors.New("streaming error: flusher not found")
-	}
-
-	flusher.Flush()
-	return nil
+func FlushWriter(c *gin.Context) error {
+	return service.FlushResponseWriter(c)
 }
 
 func SetEventStreamHeaders(c *gin.Context) {
@@ -54,16 +36,46 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 }
 
-func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
-	jsonData, err := common.Marshal(resp)
-	if err != nil {
-		common.SysError("error marshalling stream response: " + err.Error())
-	} else {
-		c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonData)})
+// Write one complete frame and surface both write and flush failures to the handler.
+func writeSSE(c *gin.Context, event, data string) error {
+	if c == nil || c.Writer == nil {
+		return errors.New("context or writer is nil")
 	}
-	_ = FlushWriter(c)
-	return nil
+	if c.Request != nil && c.Request.Context().Err() != nil {
+		return c.Request.Context().Err()
+	}
+	if strings.ContainsAny(event, "\r\n") {
+		return errors.New("invalid SSE event name")
+	}
+	if !c.Writer.Written() {
+		SetEventStreamHeaders(c)
+	}
+	var frame strings.Builder
+	frame.Grow(len(data) + len(event) + 18)
+	if event != "" {
+		frame.WriteString("event: ")
+		frame.WriteString(event)
+		frame.WriteByte('\n')
+	}
+	frame.WriteString("data: ")
+	frame.WriteString(strings.ReplaceAll(data, "\n", "\ndata: "))
+	frame.WriteString("\n\n")
+	n, err := c.Writer.Write(common.StringToByteSlice(frame.String()))
+	if err != nil {
+		return err
+	}
+	if n != frame.Len() {
+		return io.ErrShortWrite
+	}
+	return FlushWriter(c)
+}
+
+func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
+	data, err := common.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	return writeSSE(c, resp.Type, string(data))
 }
 
 func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
@@ -72,23 +84,12 @@ func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
 	_ = FlushWriter(c)
 }
 
-func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) {
-	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("data: %s", data)})
-	_ = FlushWriter(c)
+func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {
+	return writeSSE(c, resp.Type, data)
 }
 
 func StringData(c *gin.Context, str string) error {
-	if c == nil || c.Writer == nil {
-		return errors.New("context or writer is nil")
-	}
-
-	if c.Request != nil && c.Request.Context().Err() != nil {
-		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
-	}
-
-	c.Render(-1, common.CustomEvent{Data: "data: " + str})
-	return FlushWriter(c)
+	return writeSSE(c, "", str)
 }
 
 func PingData(c *gin.Context) error {

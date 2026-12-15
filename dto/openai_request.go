@@ -144,6 +144,18 @@ func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	for _, message := range r.Messages {
 		tokenCountMeta.MessagesCount++
 		texts = append(texts, message.Role)
+		if len(message.ToolCalls) > 0 {
+			for _, call := range message.ParseToolCalls() {
+				if call.Type == CustomType {
+					var custom CustomToolCall
+					if common.Unmarshal(call.Custom, &custom) == nil {
+						texts = append(texts, custom.Name, custom.Input)
+					}
+				} else if call.Type == "" || call.Type == "function" {
+					texts = append(texts, call.Function.Name, call.Function.Arguments)
+				}
+			}
+		}
 		if message.Content != nil {
 			if message.Name != nil {
 				tokenCountMeta.NameCount++
@@ -179,6 +191,10 @@ func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
 		openaiTools := r.Tools
 		for _, tool := range openaiTools {
 			tokenCountMeta.ToolsCount++
+			if tool.Type == CustomType {
+				texts = append(texts, string(tool.Custom))
+				continue
+			}
 			texts = append(texts, tool.Function.Name)
 			if tool.Function.Description != "" {
 				texts = append(texts, tool.Function.Description)
@@ -239,7 +255,7 @@ const CustomType = "custom"
 type ToolCallRequest struct {
 	ID       string          `json:"id,omitempty"`
 	Type     string          `json:"type"`
-	Function FunctionRequest `json:"function,omitempty"`
+	Function FunctionRequest `json:"function,omitzero"`
 	Custom   json.RawMessage `json:"custom,omitempty"`
 }
 
@@ -469,14 +485,14 @@ func (m *Message) ParseToolCalls() []ToolCallRequest {
 		return nil
 	}
 	var toolCalls []ToolCallRequest
-	if err := json.Unmarshal(m.ToolCalls, &toolCalls); err == nil {
+	if err := common.Unmarshal(m.ToolCalls, &toolCalls); err == nil {
 		return toolCalls
 	}
 	return toolCalls
 }
 
 func (m *Message) SetToolCalls(toolCalls any) {
-	toolCallsJson, _ := json.Marshal(toolCalls)
+	toolCallsJson, _ := common.Marshal(toolCalls)
 	m.ToolCalls = toolCallsJson
 }
 
@@ -964,11 +980,39 @@ func (r *OpenAIResponsesRequest) GetToolsMap() []map[string]any {
 	return toolsMap
 }
 
-func (r *OpenAIResponsesRequest) RemoveImageGenerationTool() {
+// Reject a forced tool choice that the channel cannot honor, including passthrough requests.
+func validateFilteredToolChoice(choice, remaining json.RawMessage) error {
+	if common.GetJsonType(choice) == "string" && common.JsonRawMessageToString(choice) == "required" && len(remaining) == 0 {
+		return fmt.Errorf("tool_choice requires a tool but image_generation is disabled")
+	}
+	var selected struct {
+		Type  string `json:"type"`
+		Tools []struct {
+			Type string `json:"type"`
+		} `json:"tools"`
+	}
+	if common.GetJsonType(choice) == "object" && common.Unmarshal(choice, &selected) == nil {
+		if selected.Type == BuildInToolImageGeneration {
+			return fmt.Errorf("image_generation is disabled for Responses tool_choice")
+		}
+		for _, t := range selected.Tools {
+			if t.Type == BuildInToolImageGeneration {
+				return fmt.Errorf("image_generation is disabled for Responses allowed_tools")
+			}
+		}
+	}
+	return nil
+}
+
+func (r *OpenAIResponsesRequest) RemoveImageGenerationTool() error {
 	filteredTools, changed := RemoveImageGenerationToolFromResponsesTools(r.Tools)
 	if changed {
+		if err := validateFilteredToolChoice(r.ToolChoice, filteredTools); err != nil {
+			return err
+		}
 		r.Tools = filteredTools
 	}
+	return nil
 }
 
 func RemoveImageGenerationToolFromResponsesJSON(data []byte) ([]byte, bool, error) {
@@ -984,6 +1028,9 @@ func RemoveImageGenerationToolFromResponsesJSON(data []byte) ([]byte, bool, erro
 	filteredTools, changed := RemoveImageGenerationToolFromResponsesTools(tools)
 	if !changed {
 		return data, false, nil
+	}
+	if err := validateFilteredToolChoice(payload["tool_choice"], filteredTools); err != nil {
+		return nil, false, err
 	}
 	if len(filteredTools) == 0 {
 		delete(payload, "tools")
@@ -1043,9 +1090,13 @@ type Reasoning struct {
 }
 
 type Input struct {
-	Type    string          `json:"type,omitempty"`
-	Role    string          `json:"role,omitempty"`
-	Content json.RawMessage `json:"content,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	Output    json.RawMessage `json:"output,omitempty"`
+	Type      string          `json:"type,omitempty"`
+	Role      string          `json:"role,omitempty"`
+	Content   json.RawMessage `json:"content,omitempty"`
 }
 
 type MediaInput struct {
@@ -1085,6 +1136,22 @@ func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
 		var inputs []Input
 		_ = common.Unmarshal(r.Input, &inputs)
 		for _, input := range inputs {
+			switch input.Type {
+			case "function_call", "custom_tool_call":
+				payload := input.Arguments
+				if input.Type == "custom_tool_call" {
+					payload = input.Input
+				}
+				mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: input.Name + "\n" + common.JsonRawMessageToString(payload)})
+				continue
+			case "function_call_output", "custom_tool_call_output":
+				if common.GetJsonType(input.Output) == "array" {
+					input.Content = input.Output // reuse text, image and file part handling
+				} else {
+					mediaInputs = append(mediaInputs, MediaInput{Type: "input_text", Text: common.JsonRawMessageToString(input.Output)})
+					continue
+				}
+			}
 			if common.GetJsonType(input.Content) == "string" {
 				var str string
 				_ = common.Unmarshal(input.Content, &str)

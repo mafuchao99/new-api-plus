@@ -8,13 +8,13 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
+	"github.com/tidwall/gjson"
 
 	"github.com/gin-gonic/gin"
 )
@@ -32,18 +32,25 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
 
-	if err := common.Unmarshal(body, &responsesResp); err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	if err := decodeResponsesPayload(body, &responsesResp); err != nil {
+		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 	}
 
 	if apiErr := responsesObjectError(common.JsonRawMessageToString(responsesResp.Status), responsesResp.GetOpenAIError(), resp.StatusCode); apiErr != nil {
 		return nil, apiErr
 	}
 
+	if info.RelayFormat != types.RelayFormatOpenAI {
+		for _, out := range responsesResp.Output {
+			if out.Type == "custom_tool_call" {
+				return nil, types.NewOpenAIError(fmt.Errorf("custom tool calls cannot be represented in %s", info.RelayFormat), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			}
+		}
+	}
 	chatId := helper.GetResponseID(c)
 	chatResp, usage, err := service.ResponsesResponseToChatCompletionsResponse(&responsesResp, chatId)
 	if err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 	}
 
 	var toolTracker responsesBuiltInToolTracker
@@ -70,7 +77,9 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
 	}
 
-	service.IOCopyBytesGracefully(c, resp, responseBody)
+	if err := service.IOCopyBytesGracefully(c, resp, responseBody); err != nil {
+		return responsesResp.Usage.ToUsage(), responsesWriteError(c, err)
+	}
 	toolTracker.apply(c, info)
 	return usage, nil
 }
@@ -97,14 +106,10 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		streamErr        *types.NewAPIError
 	)
 
-	toolCallIndexByID := make(map[string]int)
-	toolCallNameByID := make(map[string]string)
-	toolCallArgsByID := make(map[string]string)
-	toolCallNameSent := make(map[string]bool)
-	toolCallCanonicalIDByItemID := make(map[string]string)
+	var calls responsesCalls
+	nextBufferedCall := 0
 	hasSentReasoningSummary := false
 	needsReasoningSummarySeparator := false
-	toolCallIDByOutputIndex := make(map[int]string)
 
 	if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo == nil {
 		info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
@@ -116,7 +121,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 		if info.RelayFormat == types.RelayFormatOpenAI {
 			if err := helper.ObjectData(c, chunk); err != nil {
-				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+				streamErr = responsesWriteError(c, err)
 				return false
 			}
 			return true
@@ -128,7 +133,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return false
 		}
 		if err := HandleStreamFormat(c, info, string(chunkData), false, false); err != nil {
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			streamErr = responsesWriteError(c, err)
 			return false
 		}
 		return true
@@ -186,78 +191,70 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return true
 	}
 
-	sendToolCallDelta := func(callID string, name string, argsDelta string) bool {
-		if callID == "" {
+	sendCall := func(call *responsesCall, terminal bool) bool {
+		id := call.id
+		if id == "" && terminal {
+			id = call.itemID
+		}
+		if id == "" || call.name == "" {
+			if !terminal || finishReason == "length" || finishReason == "content_filter" {
+				return true
+			}
+			streamErr = types.NewOpenAIError(fmt.Errorf("missing Responses tool name or ID at index %d", call.index), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			return false
+		}
+		args := call.args.String()
+		// A provider-declared interruption retains its stop reason and usage.
+		// Do not turn a buffered prefix into an executable Messages/Gemini tool.
+		if call.kind == "function_call" && (terminal || info.RelayFormat != types.RelayFormatOpenAI) && args != "" && !gjson.Valid(args) {
+			if !terminal || finishReason == "length" || finishReason == "content_filter" {
+				return true
+			}
+			streamErr = types.NewOpenAIError(fmt.Errorf("incomplete Responses tool arguments at index %d", call.index), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			return false
+		}
+		if call.started && len(args) == call.sent {
 			return true
 		}
-		if !sendStartIfNeeded() {
+		name := call.name
+		if call.started {
+			name = ""
+		}
+		tool := dto.ToolCallResponse{ID: id, Type: "function"}
+		tool.SetIndex(call.index)
+		if call.kind == "custom_tool_call" {
+			if info.RelayFormat != types.RelayFormatOpenAI {
+				streamErr = types.NewOpenAIError(fmt.Errorf("custom tool calls cannot be represented in %s", info.RelayFormat), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+				return false
+			}
+			tool.Type = dto.CustomType
+			tool.Custom = &dto.CustomToolCall{Name: name, Input: args[call.sent:]}
+		} else {
+			tool.Function = dto.FunctionResponse{Name: name, Arguments: args[call.sent:]}
+		}
+		if !sendStartIfNeeded() || !sendChatChunk(&dto.ChatCompletionsStreamResponse{
+			Id: responseId, Object: "chat.completion.chunk", Created: createAt, Model: model,
+			Choices: []dto.ChatCompletionsStreamResponseChoice{{Index: 0, Delta: dto.ChatCompletionsStreamResponseChoiceDelta{ToolCalls: []dto.ToolCallResponse{tool}}}},
+		}) {
 			return false
 		}
-
-		idx, ok := toolCallIndexByID[callID]
-		if !ok {
-			idx = len(toolCallIndexByID)
-			toolCallIndexByID[callID] = idx
-		}
-		if name != "" {
-			toolCallNameByID[callID] = name
-		}
-		if toolCallNameByID[callID] != "" {
-			name = toolCallNameByID[callID]
-		}
-
-		tool := dto.ToolCallResponse{
-			ID:   callID,
-			Type: "function",
-			Function: dto.FunctionResponse{
-				Arguments: argsDelta,
-			},
-		}
-		tool.SetIndex(idx)
-		if name != "" && !toolCallNameSent[callID] {
-			tool.Function.Name = name
-			toolCallNameSent[callID] = true
-		}
-
-		chunk := &dto.ChatCompletionsStreamResponse{
-			Id:      responseId,
-			Object:  "chat.completion.chunk",
-			Created: createAt,
-			Model:   model,
-			Choices: []dto.ChatCompletionsStreamResponseChoice{
-				{
-					Index: 0,
-					Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
-						ToolCalls: []dto.ToolCallResponse{tool},
-					},
-				},
-			},
-		}
-		if !sendChatChunk(chunk) {
-			return false
-		}
+		call.sent = len(args)
+		call.started = true
 		sawToolCall = true
-
-		// Include tool call data in the local builder for fallback token estimation.
-		if tool.Function.Name != "" {
-			usageText.WriteString(tool.Function.Name)
-		}
-		if argsDelta != "" {
-			usageText.WriteString(argsDelta)
-		}
 		return true
 	}
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	helper.ResponsesStreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if streamErr != nil {
 			sr.Stop(streamErr)
 			return
 		}
 
 		var streamResp dto.ResponsesStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResp); err != nil {
+		if err := decodeResponsesPayload(common.StringToByteSlice(data), &streamResp); err != nil {
 			logger.LogError(c, "failed to unmarshal responses stream event: "+err.Error())
-			sr.Error(err)
+			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			sr.Stop(streamErr)
 			return
 		}
 
@@ -266,20 +263,32 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			sr.Stop(streamErr)
 			return
 		}
-		// After the first terminal event only missing usage may still arrive.
-		if finishReason != "" {
-			switch streamResp.Type {
-			case "response.completed", "response.incomplete", "response.done":
-			default:
-				return
-			}
+		switch streamResp.Type {
+		case "response.completed", "response.incomplete", "response.done":
 			counts.MergeEvent(&streamResp)
-			if streamResp.Response != nil {
+			if resp := streamResp.Response; resp != nil {
 				if lastTerminalResp == nil || len(lastTerminalResp.Output) == 0 {
-					lastTerminalResp = streamResp.Response
+					lastTerminalResp = resp
 				}
-				toolTracker.observeOutput(streamResp.Response.Output)
+				toolTracker.observeOutput(resp.Output)
+				if resp.Model != "" {
+					model = resp.Model
+				}
+				if resp.CreatedAt != 0 {
+					createAt = int64(resp.CreatedAt)
+				}
+				if err := calls.observeOutput(resp.Output); err != nil {
+					streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+					sr.Stop(streamErr)
+					return
+				}
 			}
+			if finishReason == "" {
+				finishReason = streamResp.Response.ChatFinishReason(sawToolCall)
+			}
+			return
+		}
+		if finishReason != "" {
 			return
 		}
 		switch streamResp.Type {
@@ -326,118 +335,67 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				sr.Stop(streamErr)
 			}
 
-		case "response.output_item.added", "response.output_item.done":
-			if streamResp.Item == nil {
-				break
-			}
+		default:
 			if streamResp.Type == dto.ResponsesOutputTypeItemDone {
 				toolTracker.observeDoneEvent(&streamResp)
 			}
-			if streamResp.Item.Type != "function_call" {
-				break
-			}
-
-			itemID := strings.TrimSpace(streamResp.Item.ID)
-			callID := strings.TrimSpace(streamResp.Item.CallId)
-			if callID == "" {
-				callID = toolCallCanonicalIDByItemID[itemID]
-			}
-			if callID == "" && streamResp.OutputIndex != nil {
-				callID = toolCallIDByOutputIndex[*streamResp.OutputIndex]
-			}
-			if callID == "" {
-				callID = itemID
-			}
-			if streamResp.OutputIndex != nil && callID != "" {
-				toolCallIDByOutputIndex[*streamResp.OutputIndex] = callID
-			}
-			if itemID != "" && callID != "" {
-				toolCallCanonicalIDByItemID[itemID] = callID
-			}
-			name := strings.TrimSpace(streamResp.Item.Name)
-			if name != "" {
-				toolCallNameByID[callID] = name
-			}
-
-			newArgs := streamResp.Item.ArgumentsString()
-			prevArgs := toolCallArgsByID[callID]
-			argsDelta := ""
-			if newArgs != "" && strings.HasPrefix(newArgs, prevArgs) {
-				argsDelta = newArgs[len(prevArgs):]
-				toolCallArgsByID[callID] = newArgs
-			}
-
-			if toolCallNameSent[callID] && argsDelta == "" {
-				break
-			}
-			if !sendToolCallDelta(callID, name, argsDelta) {
+			call, err := calls.observe(&streamResp)
+			if err != nil {
+				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 				sr.Stop(streamErr)
 				return
 			}
-
-		case "response.function_call_arguments.delta", "response.function_call_arguments.done":
-			itemID := strings.TrimSpace(streamResp.ItemID)
-			callID := toolCallCanonicalIDByItemID[itemID]
-			if callID == "" && streamResp.OutputIndex != nil {
-				callID = toolCallIDByOutputIndex[*streamResp.OutputIndex]
-			}
-			if callID == "" {
-				callID = itemID
-			}
-			if callID == "" {
+			if call == nil {
 				return
 			}
-			delta := streamResp.Delta
-			if streamResp.Type == "response.function_call_arguments.done" {
-				full := dto.ResponsesArgumentsString(streamResp.Arguments)
-				prev := toolCallArgsByID[callID]
-				if !strings.HasPrefix(full, prev) {
+			if info.RelayFormat == types.RelayFormatOpenAI {
+				if !sendCall(call, false) {
+					sr.Stop(streamErr)
+				}
+				return
+			}
+			// A text block closes outstanding Messages tool blocks. Emit each
+			// tool as one complete block in discovery order, including parallel calls.
+			for nextBufferedCall < len(calls.ordered) {
+				pending := calls.ordered[nextBufferedCall]
+				if !pending.complete || pending.name == "" || pending.id == "" {
+					break
+				}
+				if !sendCall(pending, false) {
+					sr.Stop(streamErr)
 					return
 				}
-				delta = full[len(prev):]
-			}
-			if delta == "" {
-				return
-			}
-			toolCallArgsByID[callID] += delta
-			if !sendToolCallDelta(callID, "", delta) {
-				sr.Stop(streamErr)
-			}
-
-		case "response.completed", "response.incomplete", "response.done":
-			counts.MergeEvent(&streamResp)
-			if streamResp.Response != nil {
-				if lastTerminalResp == nil || len(lastTerminalResp.Output) == 0 {
-					lastTerminalResp = streamResp.Response
+				if !pending.started {
+					break
 				}
-				toolTracker.observeOutput(streamResp.Response.Output)
-				if streamResp.Response.Model != "" {
-					model = streamResp.Response.Model
-				}
-				if streamResp.Response.CreatedAt != 0 {
-					createAt = int64(streamResp.Response.CreatedAt)
-				}
+				nextBufferedCall++
 			}
-			finishReason = streamResp.Response.ChatFinishReason(sawToolCall)
 		}
 	})
-
-	if streamErr != nil {
-		if c.Writer.Written() {
-			types.ErrOptionWithSkipRetry()(streamErr)
-			if info.RelayFormat == types.RelayFormatClaude {
-				_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: streamErr.ToClaudeError()})
-			} else {
-				_ = helper.ObjectData(c, gin.H{"error": streamErr.ToOpenAIError()})
+	if streamErr == nil {
+		streamErr = responsesStreamEndError(info, finishReason != "")
+	}
+	if streamErr == nil {
+		for _, call := range calls.ordered {
+			if !sendCall(call, true) {
+				break
 			}
-			common.SetContextKey(c, constant.ContextKeyStreamErrorSent, true)
 		}
+	}
+	if streamErr != nil {
+		failResponsesStream(c, info.RelayFormat, streamErr)
 		return counts.ToUsage(), streamErr
+	}
+	if sawToolCall && finishReason == "stop" {
+		finishReason = "tool_calls"
 	}
 
 	outputText := usageText.String()
 	if !counts.HasCounts() && outputText == "" && lastTerminalResp != nil {
-		outputText = extractResponsesOutputTextForUsage(lastTerminalResp)
+		outputText = responsesMessageText(lastTerminalResp)
+	}
+	if !counts.HasCounts() {
+		outputText = calls.usageText(outputText)
 	}
 	var usage *dto.Usage
 	if finishReason == "" && outputText == "" && !counts.HasAnyCount() {
@@ -447,7 +405,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		usage = resolveResponsesUsage(c, info, &counts, outputText)
 	}
 	if !sendStartIfNeeded() {
-		return nil, streamErr
+		return counts.ToUsage(), streamErr
 	}
 	if finishReason == "" {
 		finishReason = "stop"
@@ -460,16 +418,18 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		stop.Usage = usage
 	}
 	if !sendChatChunk(stop) {
-		return nil, streamErr
+		return counts.ToUsage(), streamErr
 	}
 	if info.RelayFormat == types.RelayFormatOpenAI && info.ShouldIncludeUsage && usage != nil {
 		if err := helper.ObjectData(c, helper.GenerateFinalUsageResponse(responseId, createAt, model, *usage)); err != nil {
-			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			return counts.ToUsage(), responsesWriteError(c, err)
 		}
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
-		helper.Done(c)
+		if err := helper.StringData(c, "[DONE]"); err != nil {
+			return counts.ToUsage(), responsesWriteError(c, err)
+		}
 	}
 	toolTracker.apply(c, info)
 	return usage, nil

@@ -41,9 +41,9 @@ func ShouldCopyUpstreamHeader(c *gin.Context, k string, v []string) bool {
 	return true
 }
 
-func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
+func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) error {
 	if c.Writer == nil {
-		return
+		return io.ErrClosedPipe
 	}
 
 	body := io.NopCloser(bytes.NewBuffer(data))
@@ -74,6 +74,33 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 	_, err := io.Copy(c.Writer, body)
 	if err != nil {
 		logger.LogError(c, fmt.Sprintf("failed to copy response body: %s", err.Error()))
+		return err
+	}
+	return FlushResponseWriter(c)
+}
+
+func FlushResponseWriter(c *gin.Context) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("flush panic recovered: %v", r)
+		}
+	}()
+
+	if c == nil || c.Writer == nil {
+		return nil
+	}
+
+	if c.Request != nil && c.Request.Context().Err() != nil {
+		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
+	}
+
+	// Gin's Flush has no return value. Use the underlying writer when it supports FlushError.
+	if u, ok := c.Writer.(interface{ Unwrap() http.ResponseWriter }); ok {
+		if f, ok := u.Unwrap().(interface{ FlushError() error }); ok {
+			c.Writer.WriteHeaderNow()
+			return f.FlushError()
+		}
 	}
 	c.Writer.Flush()
+	return nil
 }

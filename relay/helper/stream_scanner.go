@@ -20,6 +20,7 @@ import (
 	"github.com/bytedance/gopkg/util/gopool"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -59,6 +60,15 @@ func copyCodexSSEHeaders(c *gin.Context, resp *http.Response) {
 }
 
 func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) {
+	streamScannerHandler(c, resp, info, dataHandler, false)
+}
+
+// Responses streams carry JSON events. Other providers may use one raw payload per line.
+func ResponsesStreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) {
+	streamScannerHandler(c, resp, info, dataHandler, true)
+}
+
+func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), responses bool) {
 
 	if resp == nil || dataHandler == nil {
 		return
@@ -202,6 +212,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		}()
 		sr := newStreamResult(info.StreamStatus)
 		for data := range dataChan {
+			if c.Request.Context().Err() != nil {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+				return
+			}
 			sr.reset()
 			writeMutex.Lock()
 			dataHandler(data, sr)
@@ -226,6 +240,28 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			logger.LogDebug(c, "scanner goroutine exited")
 		}()
 
+		dispatch := func(data string) bool {
+			data = strings.TrimSpace(data)
+			if data == "" {
+				return true
+			}
+			if data == "[DONE]" {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+				return false
+			}
+			info.SetFirstResponseTime()
+			info.ReceivedResponseCount++
+			select {
+			case dataChan <- data:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		// Keep a single data line without copying it. Allocate a builder only for multiline JSON.
+		var first string
+		var multi strings.Builder
+		limit := getScannerBufferSize()
 		for scanner.Scan() {
 			// 检查是否需要停止
 			select {
@@ -239,33 +275,70 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 			ticker.Reset(streamingTimeout)
 			data := scanner.Text()
-			logger.LogDebug(c, "stream scanner data: %s", data)
+			if !responses {
+				logger.LogDebug(c, "stream scanner data: %s", data)
+			}
 
-			if len(data) < 6 {
-				continue
-			}
-			if data[:5] != "data:" && data[:6] != "[DONE]" {
-				continue
-			}
-			data = data[5:]
-			data = strings.TrimSpace(data)
 			if data == "" {
-				continue
-			}
-			if !strings.HasPrefix(data, "[DONE]") {
-				info.SetFirstResponseTime()
-				info.ReceivedResponseCount++
-
-				select {
-				case dataChan <- data:
-				case <-ctx.Done():
+				if multi.Len() > 0 {
+					first = multi.String()
+					multi.Reset()
+				}
+				if first != "" && !dispatch(first) {
 					return
 				}
-			} else {
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
-				logger.LogDebug(c, "received [DONE], stopping scanner")
+				first = ""
+				continue
+			}
+			if data != "[DONE]" {
+				var ok bool
+				data, ok = strings.CutPrefix(data, "data:")
+				if !ok {
+					continue
+				}
+				data = strings.TrimPrefix(data, " ")
+			}
+			if !responses {
+				if !dispatch(data) {
+					return
+				}
+				continue
+			}
+			trimmed := strings.TrimSpace(data)
+			if trimmed == "[DONE]" {
+				if multi.Len() > 0 {
+					first = multi.String()
+				}
+				if first != "" && !dispatch(first) {
+					return
+				}
+				dispatch(trimmed)
 				return
 			}
+			// Some upstreams omit blank separators between complete one-line events.
+			if multi.Len() == 0 && (first == "" || (strings.HasPrefix(trimmed, "{") && gjson.Valid(first))) {
+				if first != "" && !dispatch(first) {
+					return
+				}
+				first = data
+				continue
+			}
+			if multi.Len() == 0 {
+				multi.WriteString(first)
+				first = ""
+			}
+			if multi.Len()+len(data)+1 > limit {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, fmt.Errorf("Responses SSE event exceeds %d bytes", limit))
+				return
+			}
+			multi.WriteByte('\n')
+			multi.WriteString(data)
+		}
+		if multi.Len() > 0 {
+			first = multi.String()
+		}
+		if first != "" && scanner.Err() == nil && ctx.Err() == nil && !dispatch(first) {
+			return
 		}
 
 		if ctx.Err() != nil {

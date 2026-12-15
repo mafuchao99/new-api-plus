@@ -100,6 +100,7 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 	}
 
 	var instructionsParts []string
+	customIDs := make(map[string]bool)
 	inputItems := make([]map[string]any, 0, len(req.Messages))
 
 	for _, msg := range req.Messages {
@@ -132,8 +133,12 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 				continue
 			}
 
+			outputType := "function_call_output"
+			if customIDs[callID] {
+				outputType = "custom_tool_call_output"
+			}
 			inputItems = append(inputItems, map[string]any{
-				"type":    "function_call_output",
+				"type":    outputType,
 				"call_id": callID,
 				"output":  output,
 			})
@@ -171,105 +176,67 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 			"role": role,
 		}
 
-		if msg.Content == nil {
+		switch {
+		case msg.Content == nil:
 			item["content"] = ""
-			inputItems = append(inputItems, item)
-
-			if role == "assistant" {
-				for _, tc := range msg.ParseToolCalls() {
-					if strings.TrimSpace(tc.ID) == "" {
-						continue
-					}
-					if tc.Type != "" && tc.Type != "function" {
-						continue
-					}
-					name := strings.TrimSpace(tc.Function.Name)
-					if name == "" {
-						continue
-					}
-					inputItems = append(inputItems, map[string]any{
-						"type":      "function_call",
-						"call_id":   tc.ID,
-						"name":      name,
-						"arguments": tc.Function.Arguments,
-					})
-				}
-			}
-			continue
-		}
-
-		if msg.IsStringContent() {
+		case msg.IsStringContent():
 			item["content"] = msg.StringContent()
-			inputItems = append(inputItems, item)
-
-			if role == "assistant" {
-				for _, tc := range msg.ParseToolCalls() {
-					if strings.TrimSpace(tc.ID) == "" {
-						continue
+		default:
+			parts := msg.ParseContent()
+			contentParts := make([]map[string]any, 0, len(parts))
+			for _, part := range parts {
+				switch part.Type {
+				case dto.ContentTypeText:
+					textType := "input_text"
+					if role == "assistant" {
+						textType = "output_text"
 					}
-					if tc.Type != "" && tc.Type != "function" {
-						continue
-					}
-					name := strings.TrimSpace(tc.Function.Name)
-					if name == "" {
-						continue
-					}
-					inputItems = append(inputItems, map[string]any{
-						"type":      "function_call",
-						"call_id":   tc.ID,
-						"name":      name,
-						"arguments": tc.Function.Arguments,
+					contentParts = append(contentParts, map[string]any{
+						"type": textType,
+						"text": part.Text,
+					})
+				case dto.ContentTypeImageURL:
+					contentParts = append(contentParts, map[string]any{
+						"type":      "input_image",
+						"image_url": normalizeChatImageURLToString(part.ImageUrl),
+					})
+				case dto.ContentTypeInputAudio:
+					contentParts = append(contentParts, map[string]any{
+						"type":        "input_audio",
+						"input_audio": part.InputAudio,
+					})
+				case dto.ContentTypeFile:
+					contentParts = append(contentParts, map[string]any{
+						"type": "input_file",
+						"file": part.File,
+					})
+				case dto.ContentTypeVideoUrl:
+					contentParts = append(contentParts, map[string]any{
+						"type":      "input_video",
+						"video_url": part.VideoUrl,
+					})
+				default:
+					contentParts = append(contentParts, map[string]any{
+						"type": part.Type,
 					})
 				}
 			}
-			continue
+			item["content"] = contentParts
 		}
-
-		parts := msg.ParseContent()
-		contentParts := make([]map[string]any, 0, len(parts))
-		for _, part := range parts {
-			switch part.Type {
-			case dto.ContentTypeText:
-				textType := "input_text"
-				if role == "assistant" {
-					textType = "output_text"
-				}
-				contentParts = append(contentParts, map[string]any{
-					"type": textType,
-					"text": part.Text,
-				})
-			case dto.ContentTypeImageURL:
-				contentParts = append(contentParts, map[string]any{
-					"type":      "input_image",
-					"image_url": normalizeChatImageURLToString(part.ImageUrl),
-				})
-			case dto.ContentTypeInputAudio:
-				contentParts = append(contentParts, map[string]any{
-					"type":        "input_audio",
-					"input_audio": part.InputAudio,
-				})
-			case dto.ContentTypeFile:
-				contentParts = append(contentParts, map[string]any{
-					"type": "input_file",
-					"file": part.File,
-				})
-			case dto.ContentTypeVideoUrl:
-				contentParts = append(contentParts, map[string]any{
-					"type":      "input_video",
-					"video_url": part.VideoUrl,
-				})
-			default:
-				contentParts = append(contentParts, map[string]any{
-					"type": part.Type,
-				})
-			}
-		}
-		item["content"] = contentParts
 		inputItems = append(inputItems, item)
 
 		if role == "assistant" {
 			for _, tc := range msg.ParseToolCalls() {
 				if strings.TrimSpace(tc.ID) == "" {
+					continue
+				}
+				if tc.Type == dto.CustomType {
+					var call dto.CustomToolCall
+					if common.Unmarshal(tc.Custom, &call) != nil || strings.TrimSpace(call.Name) == "" {
+						return nil, errors.New("invalid custom tool call")
+					}
+					customIDs[tc.ID] = true
+					inputItems = append(inputItems, map[string]any{"type": "custom_tool_call", "name": call.Name, "input": call.Input, "call_id": tc.ID})
 					continue
 				}
 				if tc.Type != "" && tc.Type != "function" {
@@ -305,6 +272,18 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, tool := range req.Tools {
 			switch tool.Type {
+			case dto.CustomType:
+				var custom map[string]json.RawMessage
+				if common.Unmarshal(tool.Custom, &custom) != nil || common.GetJsonType(custom["name"]) != "string" || strings.TrimSpace(common.JsonRawMessageToString(custom["name"])) == "" {
+					return nil, errors.New("custom tool name is required")
+				}
+				definition := map[string]any{"type": dto.CustomType}
+				for key, value := range custom {
+					if key != "type" {
+						definition[key] = value
+					}
+				}
+				tools = append(tools, definition)
 			case "function":
 				toolObj := map[string]any{
 					"type":        "function",
@@ -343,28 +322,18 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 			}
 			if m == nil {
 				toolChoiceRaw, _ = common.Marshal(v)
-			} else if t, _ := m["type"].(string); t == "function" {
-				// Chat: {"type":"function","function":{"name":"..."}}
-				// Responses: {"type":"function","name":"..."}
-				if name, ok := m["name"].(string); ok && name != "" {
-					toolChoiceRaw, _ = common.Marshal(map[string]any{
-						"type": "function",
-						"name": name,
-					})
-				} else if fn, ok := m["function"].(map[string]any); ok {
-					if name, ok := fn["name"].(string); ok && name != "" {
-						toolChoiceRaw, _ = common.Marshal(map[string]any{
-							"type": "function",
-							"name": name,
-						})
-					} else {
-						toolChoiceRaw, _ = common.Marshal(v)
-					}
-				} else {
-					toolChoiceRaw, _ = common.Marshal(v)
-				}
 			} else {
-				toolChoiceRaw, _ = common.Marshal(v)
+				kind, _ := m["type"].(string)
+				if kind == "function" || kind == dto.CustomType {
+					name, _ := m["name"].(string)
+					if nested, ok := m[kind].(map[string]any); ok && name == "" {
+						name, _ = nested["name"].(string)
+					}
+					if name != "" {
+						m = map[string]any{"type": kind, "name": name}
+					}
+				}
+				toolChoiceRaw, _ = common.Marshal(m)
 			}
 		}
 	}

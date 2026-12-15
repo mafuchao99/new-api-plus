@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -18,6 +19,15 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// JSON decoding normally replaces invalid UTF-8 with U+FFFD. Reject corrupt
+// upstream bytes before they can change a tool input or pass through as raw SSE.
+func decodeResponsesPayload(data []byte, target any) error {
+	if !utf8.Valid(data) {
+		return fmt.Errorf("invalid UTF-8 in upstream Responses payload")
+	}
+	return common.Unmarshal(data, target)
+}
+
 func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 
@@ -27,16 +37,18 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
-	err = common.Unmarshal(responseBody, &responsesResponse)
+	err = decodeResponsesPayload(responseBody, &responsesResponse)
 	if err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 	}
 	if apiErr := responsesObjectError(common.JsonRawMessageToString(responsesResponse.Status), responsesResponse.GetOpenAIError(), resp.StatusCode); apiErr != nil {
 		return nil, apiErr
 	}
 
 	// 写入新的 response body
-	service.IOCopyBytesGracefully(c, resp, responseBody)
+	if err := service.IOCopyBytesGracefully(c, resp, responseBody); err != nil {
+		return responsesResponse.Usage.ToUsage(), responsesWriteError(c, err)
+	}
 
 	var toolTracker responsesBuiltInToolTracker
 	toolTracker.observeOutput(responsesResponse.Output)
@@ -95,22 +107,44 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	defer service.CloseResponseBodyGracefully(resp)
 
 	var counts dto.ResponsesUsage
+	var calls responsesCalls
 	var responseTextBuilder strings.Builder
 	var toolTracker responsesBuiltInToolTracker
 	var lastTerminalResp *dto.OpenAIResponsesResponse
 	var sawTerminal bool
 	var streamErr *types.NewAPIError
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	helper.ResponsesStreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
 		// 检查当前数据是否包含 completed 状态和 usage 信息
 		var streamResponse dto.ResponsesStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
+		if err := decodeResponsesPayload(common.StringToByteSlice(data), &streamResponse); err != nil {
 			logger.LogError(c, "failed to unmarshal stream response: "+err.Error())
-			sr.Error(err)
+			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			sr.Stop(streamErr)
 			return
 		}
-		sendResponsesStreamData(c, streamResponse, data)
+		if _, err := calls.observe(&streamResponse); err != nil {
+			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			sr.Stop(streamErr)
+			return
+		}
+		switch streamResponse.Type {
+		case "response.completed", "response.incomplete", "response.done":
+			if streamResponse.Response != nil {
+				if err := calls.observeOutput(streamResponse.Response.Output); err != nil {
+					streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+					sr.Stop(streamErr)
+					return
+				}
+			}
+			counts.MergeEvent(&streamResponse)
+		}
+		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
+			streamErr = responsesWriteError(c, err)
+			sr.Stop(streamErr)
+			return
+		}
 		if streamErr = responsesStreamError(&streamResponse); streamErr != nil {
 			counts.MergeEvent(&streamResponse)
 			common.SetContextKey(c, constant.ContextKeyStreamErrorSent, true)
@@ -120,14 +154,13 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		switch streamResponse.Type {
 		case "response.completed", "response.incomplete", "response.done":
 			sawTerminal = true
-			counts.MergeEvent(&streamResponse)
 			if streamResponse.Response != nil {
 				if lastTerminalResp == nil || len(lastTerminalResp.Output) == 0 {
 					lastTerminalResp = streamResponse.Response
 				}
 				toolTracker.observeOutput(streamResponse.Response.Output)
 			}
-		case "response.output_text.delta", "response.refusal.delta", "response.reasoning_summary_text.delta", "response.function_call_arguments.delta":
+		case "response.output_text.delta", "response.refusal.delta", "response.reasoning_summary_text.delta":
 			// 处理输出文本
 			responseTextBuilder.WriteString(streamResponse.Delta)
 		case dto.ResponsesOutputTypeItemDone:
@@ -135,7 +168,11 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 	})
 
+	if streamErr == nil {
+		streamErr = responsesStreamEndError(info, sawTerminal)
+	}
 	if streamErr != nil {
+		failResponsesStream(c, types.RelayFormatOpenAIResponses, streamErr)
 		return counts.ToUsage(), streamErr
 	}
 	toolTracker.apply(c, info)
@@ -145,8 +182,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 	outputText := responseTextBuilder.String()
 	if outputText == "" && lastTerminalResp != nil {
-		outputText = extractResponsesOutputTextForUsage(lastTerminalResp)
+		outputText = responsesMessageText(lastTerminalResp)
 	}
+	outputText = calls.usageText(outputText)
 	if !counts.HasAnyCount() && !sawTerminal && outputText == "" {
 		return counts.ToUsage(), nil
 	}
@@ -278,7 +316,7 @@ func (t *responsesBuiltInToolTracker) apply(c *gin.Context, info *relaycommon.Re
 	}
 }
 
-func extractResponsesOutputTextForUsage(resp *dto.OpenAIResponsesResponse) string {
+func responsesMessageText(resp *dto.OpenAIResponsesResponse) string {
 	if resp == nil || len(resp.Output) == 0 {
 		return ""
 	}
@@ -293,6 +331,21 @@ func extractResponsesOutputTextForUsage(resp *dto.OpenAIResponsesResponse) strin
 					sb.WriteString(part.Refusal)
 				}
 			}
+		}
+	}
+	return sb.String()
+}
+
+func extractResponsesOutputTextForUsage(resp *dto.OpenAIResponsesResponse) string {
+	if resp == nil {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString(responsesMessageText(resp))
+	for _, out := range resp.Output {
+		if out.Type == "custom_tool_call" {
+			sb.WriteString(out.Name)
+			sb.WriteString(common.JsonRawMessageToString(out.Input))
 		}
 		if out.Type == "function_call" {
 			if name := strings.TrimSpace(out.Name); name != "" {

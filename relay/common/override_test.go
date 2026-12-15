@@ -2302,3 +2302,18 @@ func assertJSONEqual(t *testing.T, want, got string) {
 		t.Fatalf("json not equal\nwant: %s\ngot:  %s", want, got)
 	}
 }
+
+func TestRemoveDisabledFieldsPreservesToolNumbers(t *testing.T) {
+	settings := model_setting.GetGlobalSettings()
+	old := settings.PassThroughRequestEnabled
+	settings.PassThroughRequestEnabled = false
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = old })
+	raw := []byte(`{"service_tier":"priority","stream_options":{"include_obfuscation":false,"id":9007199254740993},"tools":[{"type":"function","parameters":{"enum":[9007199254740993]}}]}`)
+	out, err := RemoveDisabledFields(raw, dto.ChannelOtherSettings{}, false)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, common2.Unmarshal(out, &fields))
+	require.NotContains(t, fields, "service_tier")
+	require.Equal(t, `{"id":9007199254740993}`, string(fields["stream_options"]))
+	require.Equal(t, `[{"type":"function","parameters":{"enum":[9007199254740993]}}]`, string(fields["tools"]))
+}

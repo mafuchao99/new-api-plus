@@ -1,0 +1,273 @@
+package openai
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/types"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+const (
+	addedTool      = `{"type":"response.output_item.added","item":{"type":"function_call","id":"fc","name":"run","call_id":"call"},"output_index":0}`
+	partialTool    = `{"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{\"x\":"}`
+	toolSnapshot   = `{"type":"function_call","id":"fc","name":"run","call_id":"call","arguments":"{\"x\":42}"}`
+	toolEnd        = `{"type":"response.output_item.done","item":` + toolSnapshot + `}`
+	toolTerminal   = `{"type":"response.completed","response":{"output":[` + toolSnapshot + `]}}`
+	customAdded    = `{"type":"response.output_item.added","item":{"type":"custom_tool_call","id":"ct","name":"exec","call_id":"a"}}`
+	customDelta    = `{"type":"response.custom_tool_call_input.delta","item_id":"ct","delta":"text('测试😀')"}`
+	customItem     = `{"type":"custom_tool_call","id":"ct","call_id":"a","name":"exec","input":"text('测试😀')"}`
+	customTerminal = `{"type":"response.completed","response":{"output":[` + customItem + `]}}`
+)
+
+func TestResponsesToolSnapshotRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []string
+	}{
+		{"terminal only", []string{toolTerminal}},
+		{"prefix", []string{addedTool, partialTool, toolTerminal}},
+		{"late identity", []string{partialTool, toolEnd, toolTerminal}},
+		{"text between deltas", []string{addedTool, partialTool, `{"type":"response.output_text.delta","delta":"wait"}`, `{"type":"response.function_call_arguments.delta","item_id":"fc","delta":"42}"}`, toolEnd, toolTerminal}},
+	} {
+		for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude} {
+			t.Run(tc.name+"/"+string(format), func(t *testing.T) {
+				body, _, apiErr, _ := relayResponsesEvents(t, format, tc.events...)
+				require.Nil(t, apiErr)
+				var name, args string
+				for _, line := range strings.Split(body, "\n") {
+					data, ok := strings.CutPrefix(line, "data: ")
+					if !ok || data == "[DONE]" {
+						continue
+					}
+					v := gjson.Parse(data)
+					for _, tool := range v.Get("choices.0.delta.tool_calls").Array() {
+						assert.Equal(t, "call", tool.Get("id").String())
+						name += tool.Get("function.name").String()
+						args += tool.Get("function.arguments").String()
+					}
+					name += v.Get("content_block.name").String()
+					args += v.Get("delta.partial_json").String()
+				}
+				assert.Equal(t, "run", name)
+				assert.Equal(t, `{"x":42}`, args)
+				if format == types.RelayFormatClaude {
+					assert.Contains(t, body, `"stop_reason":"tool_use"`)
+				} else {
+					assert.Contains(t, body, `"finish_reason":"tool_calls"`)
+				}
+				if tc.name == "text between deltas" {
+					assert.Contains(t, body, "wait")
+				}
+			})
+		}
+	}
+}
+
+func TestResponsesCustomToolIntegrity(t *testing.T) {
+	events := []string{customAdded, customDelta, `{"type":"response.custom_tool_call_input.done","item_id":"ct","input":"text('测试😀')"}`, `{"type":"response.output_item.done","item":` + customItem + `}`, customTerminal}
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAIResponses, types.RelayFormatOpenAI, types.RelayFormatClaude} {
+		body, usage, apiErr, _ := relayResponsesEvents(t, format, events...)
+		if format == types.RelayFormatClaude {
+			require.NotNil(t, apiErr)
+			assert.Contains(t, apiErr.Error(), "custom tool")
+			assert.NotContains(t, body, "end_turn")
+			continue
+		}
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, service.EstimateTokenByModel("gpt-6.3-astra", "exectext('测试😀')"), usage.CompletionTokens)
+		if format == types.RelayFormatOpenAIResponses {
+			for _, event := range events {
+				assert.Contains(t, body, "data: "+event+"\n\n")
+			}
+		} else {
+			assert.Contains(t, body, `"custom":{"name":"exec"`)
+			assert.NotContains(t, body, `"function":`)
+			assert.Equal(t, 1, strings.Count(body, "text('测试😀')"))
+			assert.Contains(t, body, `"finish_reason":"tool_calls"`)
+		}
+	}
+	body, u, err, _ := relayResponsesEvents(t, types.RelayFormatOpenAIResponses, customAdded, customDelta, strings.Replace(customTerminal, "测试", "不同", 1))
+	require.NotNil(t, err)
+	assert.True(t, types.IsSkipRetryError(err))
+	assert.Zero(t, u.TotalTokens)
+	assert.NotContains(t, body, "response.completed")
+	assert.NotContains(t, err.Error(), "测试")
+}
+
+type interruptedToolReader struct{}
+
+func (interruptedToolReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+type failedToolWriter struct {
+	*httptest.ResponseRecorder
+	mode string
+}
+
+func (w failedToolWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "custom_tool_call_input.delta") {
+		switch w.mode {
+		case "short":
+			return len(p) - 1, nil
+		case "write":
+			return 0, io.ErrClosedPipe
+		}
+	}
+	return w.ResponseRecorder.Write(p)
+}
+func (w failedToolWriter) FlushError() error {
+	if w.mode == "flush" {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
+
+func TestResponsesInterruptedTools(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+	for _, tc := range []string{"eof", "read", "invalid", "write", "short", "flush", "done before terminal"} {
+		t.Run(tc, func(t *testing.T) {
+			writer := failedToolWriter{httptest.NewRecorder(), tc}
+			c, _ := gin.CreateTestContext(writer)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{IsStream: true, RelayFormat: types.RelayFormatOpenAIResponses}
+			info.SetEstimatePromptTokens(24)
+			data := "data: " + customAdded + "\n\ndata: " + customDelta + "\n\n"
+			var tail io.Reader = strings.NewReader("data: " + completedWithUsage + "\n\n")
+			switch tc {
+			case "read":
+				tail = interruptedToolReader{}
+			case "eof":
+				tail = strings.NewReader("")
+			case "done before terminal":
+				tail = strings.NewReader("data: [DONE]\n\n")
+			case "invalid":
+				tail = io.MultiReader(strings.NewReader("data: {bad}\n\n"), tail)
+			}
+			resp := &http.Response{Body: io.NopCloser(io.MultiReader(strings.NewReader(data), tail))}
+			u, err := OaiResponsesStreamHandler(c, info, resp)
+			require.NotNil(t, err)
+			assert.True(t, types.IsSkipRetryError(err))
+			assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyStreamErrorSent))
+			assert.Zero(t, u.TotalTokens)
+			assert.NotContains(t, writer.Body.String(), "response.completed")
+		})
+	}
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude} {
+		for _, events := range [][]string{{addedTool, partialTool}, {addedTool, partialTool, partialTool, toolTerminal}} {
+			body, _, err, _ := relayResponsesEvents(t, format, events...)
+			require.NotNil(t, err)
+			assert.NotContains(t, body, "[DONE]")
+			assert.NotContains(t, body, "message_stop")
+		}
+	}
+}
+
+func TestResponsesMultilineToolEvent(t *testing.T) {
+	multiline := `{"type":"response.output_item.done",` + "\r\ndata: " + `"item":` + customItem + `}`
+	body, u, err, _ := relayResponsesEvents(t, types.RelayFormatOpenAIResponses, strings.ReplaceAll(multiline, "\r\n", "\n"), completedWithUsage)
+	require.Nil(t, err)
+	assert.Equal(t, 105, u.TotalTokens)
+	assert.Contains(t, body, "data: "+strings.ReplaceAll(multiline, "\r\n", "\n")+"\n\n")
+	chat, _, err, _ := relayResponsesEvents(t, types.RelayFormatOpenAI, multiline, completedWithUsage)
+	require.Nil(t, err)
+	assert.Contains(t, chat, "text('测试😀')")
+	var parsed dto.ResponsesStreamResponse
+	frame, _, ok := strings.Cut(body, "\n\n")
+	require.True(t, ok)
+	_, payload, ok := strings.Cut(frame, "\ndata: ")
+	require.True(t, ok)
+	require.NoError(t, common.UnmarshalJsonStr(strings.ReplaceAll(payload, "\ndata: ", "\n"), &parsed))
+	require.NotNil(t, parsed.Item)
+	assert.Equal(t, "a", parsed.Item.CallId)
+}
+
+func TestResponsesRejectsCorruptToolInput(t *testing.T) {
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAIResponses, types.RelayFormatOpenAI} {
+		for _, tc := range []struct{ name, delta, terminal string }{
+			{"empty snapshot", customDelta, strings.Replace(customTerminal, "text('测试😀')", "", 1)},
+			{"invalid UTF-8", strings.Replace(customDelta, "测试", "\xff", 1), completedWithUsage},
+		} {
+			t.Run(tc.name+"/"+string(format), func(t *testing.T) {
+				body, usage, err, _ := relayResponsesEvents(t, format, customAdded, tc.delta, tc.terminal)
+				require.NotNil(t, err)
+				assert.True(t, types.IsSkipRetryError(err))
+				assert.Zero(t, usage.TotalTokens)
+				assert.NotContains(t, body, "response.completed")
+				assert.NotContains(t, body, "[DONE]")
+				assert.NotContains(t, body, "\ufffd")
+				assert.NotContains(t, body, "\xff")
+			})
+		}
+	}
+}
+
+func TestResponsesIncompleteMessagesTool(t *testing.T) {
+	body, usage, apiErr, _ := relayResponsesEvents(t, types.RelayFormatClaude, addedTool, partialTool,
+		`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":100,"output_tokens":5}}}`)
+	require.Nil(t, apiErr)
+	assert.Equal(t, 105, usage.TotalTokens)
+	assert.Contains(t, body, `"stop_reason":"max_tokens"`)
+	assert.NotContains(t, body, `"type":"tool_use"`)
+	assert.NotContains(t, body, "partial_json")
+}
+
+func TestResponsesToolArgumentPrecision(t *testing.T) {
+	const output = `{"output":[{"type":"function_call","call_id":"call","name":"run","arguments":"{\"nested\":[9007199254740993]}"}],"usage":{"input_tokens":10,"output_tokens":5}}`
+	for _, format := range []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatGemini} {
+		t.Run(string(format), func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(output))}
+			_, err := OaiResponsesToChatHandler(c, &relaycommon.RelayInfo{RelayFormat: format}, resp)
+			require.Nil(t, err)
+			assert.Contains(t, rec.Body.String(), `"nested":[9007199254740993]`)
+			body, _, err, _ := relayResponsesEvents(t, format, `{"type":"response.completed","response":`+output+`}`)
+			require.Nil(t, err)
+			assert.Contains(t, body, "9007199254740993")
+		})
+	}
+}
+
+func TestResponsesNonStreamPartialTool(t *testing.T) {
+	const partial = `"output":[{"type":"function_call","call_id":"call","name":"run","arguments":"{\"x\":"}],"usage":{"input_tokens":100,"output_tokens":5}`
+	for _, tc := range []struct {
+		name, status string
+		code         int
+	}{
+		{"complete", `"status":"completed"`, http.StatusBadGateway},
+		{"limited", `"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}`, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{" + tc.status + "," + partial + "}"))}
+			usage, err := OaiResponsesToChatHandler(c, &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude}, resp)
+			if tc.code != http.StatusOK {
+				require.NotNil(t, err)
+				assert.Equal(t, tc.code, err.StatusCode)
+				assert.Empty(t, rec.Body.String())
+				return
+			}
+			require.Nil(t, err)
+			assert.Equal(t, 105, usage.TotalTokens)
+			assert.Contains(t, rec.Body.String(), `"stop_reason":"max_tokens"`)
+			assert.NotContains(t, rec.Body.String(), "tool_use")
+		})
+	}
+}

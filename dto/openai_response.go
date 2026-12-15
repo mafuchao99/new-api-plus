@@ -121,12 +121,18 @@ func (c *ChatCompletionsStreamResponseChoiceDelta) SetReasoningContent(s string)
 	//c.Reasoning = &s
 }
 
+type CustomToolCall struct {
+	Name  string `json:"name,omitempty"`
+	Input string `json:"input"`
+}
+
 type ToolCallResponse struct {
 	// Index is not nil only in chat completion chunk object
 	Index    *int             `json:"index,omitempty"`
 	ID       string           `json:"id,omitempty"`
 	Type     any              `json:"type"`
-	Function FunctionResponse `json:"function"`
+	Function FunctionResponse `json:"function,omitzero"`
+	Custom   *CustomToolCall  `json:"custom,omitempty"`
 }
 
 func (c *ToolCallResponse) SetIndex(i int) {
@@ -384,6 +390,7 @@ func (o *OpenAIResponsesResponse) ChatFinishReason(hasTools bool) string {
 }
 
 type ResponsesOutput struct {
+	Input     json.RawMessage          `json:"input,omitempty"`
 	Type      string                   `json:"type"`
 	ID        string                   `json:"id"`
 	Status    string                   `json:"status"`
@@ -439,6 +446,7 @@ const (
 
 // ResponsesStreamResponse 用于处理 /v1/responses 流式响应
 type ResponsesStreamResponse struct {
+	Input     json.RawMessage          `json:"input,omitempty"`
 	Usage     *ResponsesUsage          `json:"usage,omitempty"`
 	Arguments json.RawMessage          `json:"arguments,omitempty"`
 	Error     any                      `json:"error,omitempty"`

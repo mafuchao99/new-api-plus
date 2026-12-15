@@ -513,3 +513,16 @@ func TestStreamScannerHandler_StreamStatus_ReplacesPreInitialized(t *testing.T) 
 	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
 	assert.Equal(t, 0, info.StreamStatus.TotalErrorCount())
 }
+
+func TestResponsesScannerMultilineBoundaries(t *testing.T) {
+	c, resp, info := setupStreamTest(t, strings.NewReader(
+		"event: message\r\ndata: {\"type\":\"message\",\r\n: ping\r\ndata: \"item\":\r\ndata: {\"id\":42}}\r\n\r\n"+
+			"data: {\"type\":\"a\"}\ndata: {\"type\":\"b\"}\ndata: [DONE]\n"))
+	var events []string
+	ResponsesStreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) { events = append(events, data) })
+	require.Len(t, events, 3)
+	assert.JSONEq(t, `{"type":"message","item":{"id":42}}`, events[0])
+	assert.Equal(t, `{"type":"a"}`, events[1])
+	assert.Equal(t, `{"type":"b"}`, events[2])
+	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+}
