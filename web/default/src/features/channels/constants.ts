@@ -79,6 +79,12 @@ export const CHANNEL_TYPES = {
   58: 'Advanced Custom',
 } as const
 
+// Channel types that support opting into /v1/responses over WebSocket
+// (OpenAI=1, Azure=3, Codex=57, Advanced Custom=58).
+export const RESPONSES_WEBSOCKET_SUPPORTED_CHANNEL_TYPES: readonly number[] = [
+  1, 3, 57, 58,
+]
+
 const CHANNEL_TYPE_DISPLAY_ORDER: number[] = [
   1, 14, 33, 24, 43, 3, 41, 48, 58, 42, 34, 20, 4, 40, 27, 25, 17, 26, 15, 46,
   23, 18, 45, 31, 35, 49, 19, 47, 37, 38, 39, 11, 8, 57, 22, 21, 44, 2, 5, 36,

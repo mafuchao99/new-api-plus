@@ -120,21 +120,25 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other map[string]inter
 	}
 	ss := relayInfo.StreamStatus
 	status := "ok"
-	if !ss.IsNormalEnd() || ss.HasErrors() {
+	emptyFailure := ss.EndedWithoutEvent()
+	if !ss.IsNormalEnd() || ss.HasErrors() || emptyFailure {
 		status = "error"
+	}
+	if emptyFailure {
+		other["empty_failure"] = true
 	}
 	streamInfo := map[string]interface{}{
 		"status":     status,
 		"end_reason": string(ss.EndReason),
 	}
 	if ss.EndError != nil {
-		streamInfo["end_error"] = ss.EndError.Error()
+		streamInfo["end_error"] = common.PublicError(ss.EndError).Error()
 	}
 	if ss.ErrorCount > 0 {
 		streamInfo["error_count"] = ss.ErrorCount
 		messages := make([]string, 0, len(ss.Errors))
 		for _, e := range ss.Errors {
-			messages = append(messages, e.Message)
+			messages = append(messages, common.PublicErrorText(e.Message))
 		}
 		streamInfo["errors"] = messages
 	}

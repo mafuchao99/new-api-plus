@@ -35,13 +35,76 @@ type routeSwitchRequestSelection struct {
 }
 
 func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.EffectiveRouteLineSelection, bool, error) {
+	selected, automatic, matched, err := resolveEffectiveRouteLine(param)
+	if err != nil {
+		clearRouteLineContext(param.Ctx)
+		if selected != nil {
+			sel := selected.selection
+			return nil, &sel, matched, err
+		}
+		return nil, nil, matched, err
+	}
+	if !matched || selected == nil {
+		clearRouteLineContext(param.Ctx)
+		return nil, nil, false, nil
+	}
+	channel, err := selectRouteLineBindingChannel(selected.bindings, param.IsStream, param.GetRetry())
+	if err != nil {
+		clearRouteLineContext(param.Ctx)
+		return nil, nil, true, err
+	}
+	setRouteLineContext(param.Ctx, selected.selection)
+	if automatic != nil {
+		param.Ctx.Set(routeSwitchRequestSelectionKey, *automatic)
+	}
+	return channel, &selected.selection, true, nil
+}
+
+// ValidateLockedRouteLineChannel re-evaluates route-line permissions, custom
+// overrides, automatic switches, and channel bindings for a subsequent request
+// on a persistent connection. If the active route line or channel eligibility
+// changed, it returns an error so the caller forces a reconnect.
+func ValidateLockedRouteLineChannel(c *gin.Context, modelName, requestPath string, lockedChannelID, lockedRouteLineID, lockedRouteSlotID int, requireResponsesWS bool) error {
+	param := &RetryParam{
+		Ctx:                       c,
+		ModelName:                 modelName,
+		RequestPath:               requestPath,
+		IsStream:                  true,
+		RequireResponsesWebSocket: requireResponsesWS,
+	}
+	selected, _, matched, err := resolveEffectiveRouteLine(param)
+	if lockedRouteLineID == 0 {
+		if err != nil || matched {
+			return errors.New("route line policy changed; reconnect required")
+		}
+		clearRouteLineContext(c)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !matched || selected == nil {
+		return errors.New("route line is no longer active for this model; reconnect required")
+	}
+	if selected.selection.Line.Id != lockedRouteLineID || (lockedRouteSlotID > 0 && selected.selection.Slot.Id != lockedRouteSlotID) {
+		return errors.New("effective route line changed; reconnect required")
+	}
+	for _, binding := range selected.bindings {
+		if binding.ChannelId == lockedChannelID {
+			setRouteLineContext(c, selected.selection)
+			return nil
+		}
+	}
+	return errors.New("channel binding on route line is no longer enabled; reconnect required")
+}
+
+func resolveEffectiveRouteLine(param *RetryParam) (*routeLineMatchedChannels, *routeSwitchRequestSelection, bool, error) {
 	if param == nil || param.Ctx == nil || strings.TrimSpace(param.ModelName) == "" {
 		return nil, nil, false, nil
 	}
 
 	tokenId := common.GetContextKeyInt(param.Ctx, constant.ContextKeyTokenId)
 	if tokenId <= 0 {
-		clearRouteLineContext(param.Ctx)
 		return nil, nil, false, nil
 	}
 
@@ -53,13 +116,8 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 		if err != nil {
 			return nil, nil, true, err
 		}
-		candidates := routeSwitchTargetBindings(bindings, chosen.sourceChannelId, param.ModelName, param.RequestPath)
-		channel, err := selectRouteLineBindingChannel(candidates, param.IsStream, param.GetRetry())
-		if err != nil {
-			return nil, nil, true, err
-		}
-		setRouteLineContext(param.Ctx, chosen.selection)
-		return channel, &chosen.selection, true, nil
+		candidates := routeSwitchTargetBindings(bindings, chosen.sourceChannelId, param.ModelName, param.RequestPath, param.RequireResponsesWebSocket)
+		return &routeLineMatchedChannels{selection: chosen.selection, bindings: candidates}, nil, true, nil
 	}
 	if !switchChecked {
 		param.Ctx.Set(routeSwitchRequestSelectionKey, nil)
@@ -71,7 +129,6 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 	// 3. 再用这些最终线路去匹配当前请求模型，命中后才进入线路渠道池。
 	selections, err := model.ListEffectiveRouteLineSelections(tokenId)
 	if err != nil {
-		clearRouteLineContext(param.Ctx)
 		return nil, nil, false, err
 	}
 
@@ -84,7 +141,6 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 	if len(routeLineIds) > 0 {
 		bindings, err = model.ListEnabledRouteLineBindings(routeLineIds)
 		if err != nil {
-			clearRouteLineContext(param.Ctx)
 			return nil, nil, false, err
 		}
 	}
@@ -100,7 +156,7 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 	for _, selection := range selections {
 		lineBindings := bindingsByLine[selection.Line.Id]
 		if selection.Line.Enabled {
-			candidates := filterRouteLineBindings(lineBindings, param.ModelName, param.RequestPath)
+			candidates := filterRouteLineBindings(lineBindings, param.ModelName, param.RequestPath, param.RequireResponsesWebSocket)
 			if len(candidates) > 0 {
 				matchedLines = append(matchedLines, routeLineMatchedChannels{
 					selection: selection,
@@ -122,7 +178,6 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 
 	failedSelection, err := findUnavailableCustomRouteLineForModel(unavailableCustomLines, param.ModelName, param.RequestPath)
 	if err != nil {
-		clearRouteLineContext(param.Ctx)
 		return nil, nil, true, err
 	}
 
@@ -139,8 +194,7 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 			for _, original := range fallbacks {
 				automatic, bindings, err = resolveRouteSwitchSelection(param, tokenId, original, true)
 				if err != nil {
-					clearRouteLineContext(param.Ctx)
-					return nil, &original, true, err
+					return &routeLineMatchedChannels{selection: original}, nil, true, err
 				}
 				if automatic != nil {
 					break
@@ -152,15 +206,13 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 			if automatic == nil && failedSelection == nil {
 				automatic, bindings, err = resolveLockedRouteSwitchFallback(param, tokenId)
 				if err != nil {
-					clearRouteLineContext(param.Ctx)
 					return nil, nil, true, err
 				}
 			}
 		}
 		if automatic == nil {
-			clearRouteLineContext(param.Ctx)
 			if failedSelection != nil {
-				return nil, failedSelection, true, fmt.Errorf("所选线路「%s」暂无可用渠道或线路已关闭，请联系管理员或在 API 密钥中切换线路", failedSelection.Line.Name)
+				return &routeLineMatchedChannels{selection: *failedSelection}, nil, true, fmt.Errorf("所选线路「%s」暂无可用渠道或线路已关闭，请联系管理员或在 API 密钥中切换线路", failedSelection.Line.Name)
 			}
 			return nil, nil, false, nil
 		}
@@ -178,8 +230,7 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 		if !switchChecked {
 			automatic, bindings, err = resolveRouteSwitchSelection(param, tokenId, selected.selection, false)
 			if err != nil {
-				clearRouteLineContext(param.Ctx)
-				return nil, &selected.selection, true, err
+				return &routeLineMatchedChannels{selection: selected.selection}, nil, true, err
 			}
 		}
 	}
@@ -187,16 +238,7 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 		selected.selection = automatic.selection
 		selected.bindings = bindings
 	}
-	channel, err := selectRouteLineBindingChannel(selected.bindings, param.IsStream, param.GetRetry())
-	if err != nil {
-		clearRouteLineContext(param.Ctx)
-		return nil, nil, true, err
-	}
-	setRouteLineContext(param.Ctx, selected.selection)
-	if automatic != nil {
-		param.Ctx.Set(routeSwitchRequestSelectionKey, *automatic)
-	}
-	return channel, &selected.selection, true, nil
+	return &selected, automatic, true, nil
 }
 
 func resolveLockedRouteSwitchFallback(param *RetryParam, tokenId int) (*routeSwitchRequestSelection, []model.ChannelRouteBinding, error) {
@@ -258,7 +300,7 @@ func resolveLockedRouteSwitchFallback(param *RetryParam, tokenId int) (*routeSwi
 		}
 		var candidates []model.ChannelRouteBinding
 		if targetLine.Enabled {
-			candidates = routeSwitchTargetBindings(targetLine.Bindings, override.ChannelId, param.ModelName, param.RequestPath)
+			candidates = routeSwitchTargetBindings(targetLine.Bindings, override.ChannelId, param.ModelName, param.RequestPath, param.RequireResponsesWebSocket)
 		}
 		if len(candidates) == 0 {
 			return nil, nil, errors.New("锁定线路暂无可用渠道，请联系管理员")
@@ -275,7 +317,7 @@ func resolveLockedRouteSwitchFallback(param *RetryParam, tokenId int) (*routeSwi
 	return nil, nil, nil
 }
 
-func filterRouteLineBindings(bindings []model.ChannelRouteBinding, modelName string, requestPath string) []model.ChannelRouteBinding {
+func filterRouteLineBindings(bindings []model.ChannelRouteBinding, modelName string, requestPath string, requireResponsesWS bool) []model.ChannelRouteBinding {
 	candidates := make([]model.ChannelRouteBinding, 0, len(bindings))
 	for _, binding := range bindings {
 		if !binding.Enabled || binding.Channel == nil {
@@ -288,6 +330,9 @@ func filterRouteLineBindings(bindings []model.ChannelRouteBinding, modelName str
 			continue
 		}
 		if !model.ChannelSupportsRequestPath(binding.Channel, requestPath) {
+			continue
+		}
+		if requireResponsesWS && !model.ChannelSupportsResponsesWebSocket(binding.Channel, requestPath) {
 			continue
 		}
 		candidates = append(candidates, binding)

@@ -27,6 +27,9 @@ const (
 	InitialScannerBufferSize    = 64 << 10  // 64KB (64*1024)
 	DefaultMaxScannerBufferSize = 128 << 20 // 64MB (64*1024*1024) default SSE buffer size
 	DefaultPingInterval         = 10 * time.Second
+	streamWriteTimeout          = 30 * time.Second
+	streamMinClientRate         = 8 << 10 // bytes per second
+	maxNonEventText             = 2 << 10 // bounded non-SSE text captured when a stream carries no events
 )
 
 func getScannerBufferSize() int {
@@ -40,6 +43,52 @@ func NewStreamScanner(reader io.Reader) *bufio.Scanner {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, InitialScannerBufferSize), getScannerBufferSize())
 	return scanner
+}
+
+// StreamWriteBudget gives the writes of one stream a deadline of
+// streamWriteTimeout past the time a client reading at streamMinClientRate
+// needs for everything written so far.
+type StreamWriteBudget struct {
+	drainBy time.Time
+}
+
+// Deadline returns the write deadline for n more bytes written at now.
+func (b *StreamWriteBudget) Deadline(now time.Time, n int) time.Time {
+	if b.drainBy.Before(now) {
+		b.drainBy = now
+	}
+	b.drainBy = b.drainBy.Add(time.Duration(n) * time.Second / streamMinClientRate)
+	return b.drainBy.Add(streamWriteTimeout)
+}
+
+type streamResponseWriter struct {
+	gin.ResponseWriter
+	budget StreamWriteBudget
+}
+
+func wrapStreamResponseWriter(w gin.ResponseWriter) gin.ResponseWriter {
+	if w == nil {
+		return nil
+	}
+	if _, ok := w.(*streamResponseWriter); ok {
+		return w
+	}
+	return &streamResponseWriter{ResponseWriter: w}
+}
+
+func (w *streamResponseWriter) Write(p []byte) (int, error) {
+	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(w.budget.Deadline(time.Now(), len(p)))
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *streamResponseWriter) WriteString(s string) (int, error) {
+	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(w.budget.Deadline(time.Now(), len(s)))
+	return w.ResponseWriter.WriteString(s)
+}
+
+// Unwrap lets http.ResponseController and FlushResponseWriter reach the underlying writer.
+func (w *streamResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func copyCodexSSEHeaders(c *gin.Context, resp *http.Response) {
@@ -59,22 +108,51 @@ func copyCodexSSEHeaders(c *gin.Context, resp *http.Response) {
 	}
 }
 
-func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) {
-	streamScannerHandler(c, resp, info, dataHandler, false)
+// StreamScannerOption customizes StreamScannerHandler behavior.
+type StreamScannerOption func(*streamScannerConfig)
+
+type streamScannerConfig struct {
+	isFirstResponse func(data string) bool
+}
+
+// WithFirstResponsePredicate delays info.SetFirstResponseTime until a non-[DONE]
+// SSE data frame satisfies pred. A nil predicate records on the first frame.
+func WithFirstResponsePredicate(pred func(data string) bool) StreamScannerOption {
+	return func(cfg *streamScannerConfig) {
+		cfg.isFirstResponse = pred
+	}
+}
+
+func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), opts ...StreamScannerOption) {
+	streamScannerHandler(c, resp, info, dataHandler, false, opts...)
 }
 
 // Responses streams carry JSON events. Other providers may use one raw payload per line.
-func ResponsesStreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) {
-	streamScannerHandler(c, resp, info, dataHandler, true)
+func ResponsesStreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), opts ...StreamScannerOption) {
+	streamScannerHandler(c, resp, info, dataHandler, true, opts...)
 }
 
-func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), responses bool) {
+func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), responses bool, opts ...StreamScannerOption) {
 
 	if resp == nil || dataHandler == nil {
 		return
 	}
 
+	var cfg streamScannerConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	// Finish request-level keepalive before modifying headers or starting scanner writes.
+	if writer := keepAliveWriter(c); writer != nil {
+		writer.stop()
+	}
+
 	info.StreamStatus = relaycommon.NewStreamStatus()
+	receivedBefore := info.ReceivedResponseCount
+	var nonEventText strings.Builder
 
 	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
 
@@ -117,23 +195,42 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			pingTicker.Stop()
 		}
 
-		// 等待所有 goroutine 退出，最多等待5秒
+		// 等待所有 goroutine 退出；若写操作卡死则立即缩短写超时中断阻塞写，避免协程越界访问 Gin Context
 		done := make(chan struct{})
 		gopool.Go(func() {
 			wg.Wait()
 			close(done)
 		})
 
+		exited := false
 		select {
 		case <-done:
+			exited = true
+		case <-time.After(100 * time.Millisecond):
+			if c != nil && c.Writer != nil {
+				_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now())
+			}
+			select {
+			case <-done:
+				exited = true
+			case <-time.After(5 * time.Second):
+				logger.LogError(c, "timeout waiting for goroutines to exit")
+			}
+		}
+		if exited {
+			if info.ReceivedResponseCount == receivedBefore {
+				written := 0
+				if c != nil && c.Writer != nil {
+					written = c.Writer.Size()
+				}
+				info.StreamStatus.MarkNoEvent(strings.ToValidUTF8(nonEventText.String(), ""), written)
+			}
 			info.StreamStatus.NormalizeCompletedClientGone()
 			if info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() {
 				logger.LogInfo(c, fmt.Sprintf("stream ended: %s", info.StreamStatus.Summary()))
 			} else {
 				logger.LogError(c, fmt.Sprintf("stream ended: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
 			}
-		case <-time.After(5 * time.Second):
-			logger.LogError(c, "timeout waiting for goroutines to exit")
 		}
 	}()
 
@@ -163,9 +260,11 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			for {
 				select {
 				case <-pingTicker.C:
-					// 使用超时机制防止写操作阻塞
+					// 使用超时机制防止写操作阻塞，并将写协程纳入 WaitGroup 生命周期管理
 					done := make(chan error, 1)
+					wg.Add(1)
 					gopool.Go(func() {
+						defer wg.Done()
 						writeMutex.Lock()
 						defer writeMutex.Unlock()
 						done <- PingData(c)
@@ -182,6 +281,9 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 					case <-time.After(10 * time.Second):
 						logger.LogError(c, "ping data send timeout")
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, fmt.Errorf("ping send timeout"))
+						if c != nil && c.Writer != nil {
+							_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now())
+						}
 						return
 					case <-ctx.Done():
 						return
@@ -250,7 +352,9 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				return false
 			}
-			info.SetFirstResponseTime()
+			if info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
+				info.SetFirstResponseTime()
+			}
 			info.ReceivedResponseCount++
 			select {
 			case dataChan <- data:
@@ -293,8 +397,18 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 			if data != "[DONE]" {
 				var ok bool
+				rawLine := data
 				data, ok = strings.CutPrefix(data, "data:")
 				if !ok {
+					trimmedLine := strings.TrimSpace(rawLine)
+					field, _, _ := strings.Cut(trimmedLine, ":")
+					sseField := field == "" || field == "event" || field == "id" || field == "retry"
+					if info.ReceivedResponseCount == receivedBefore && trimmedLine != "" && !sseField && nonEventText.Len() < maxNonEventText {
+						if nonEventText.Len() > 0 {
+							nonEventText.WriteByte('\n')
+						}
+						nonEventText.WriteString(trimmedLine[:min(len(trimmedLine), maxNonEventText-nonEventText.Len())])
+					}
 					continue
 				}
 				data = strings.TrimPrefix(data, " ")

@@ -373,7 +373,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				nextBufferedCall++
 			}
 		}
-	})
+	}, helper.WithFirstResponsePredicate(hasResponsesStreamOutput))
 	if streamErr == nil {
 		streamErr = responsesStreamEndError(info, finishReason != "")
 	}

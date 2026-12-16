@@ -184,6 +184,8 @@ var BatchUpdateInterval int
 var RelayTimeout int // unit is second
 
 var RelayIdleConnTimeout int // unit is second
+var RelayHTTP2PingIdleTimeout int // seconds without incoming HTTP/2 frames before probing; 0 disables probes
+var RelayHTTP2PingTimeout int     // seconds to wait for an HTTP/2 PING acknowledgement
 var RelayMaxIdleConns int
 var RelayMaxIdleConnsPerHost int
 

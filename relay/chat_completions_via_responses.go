@@ -443,6 +443,9 @@ func chatJSONViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adaptor c
 
 	if info.IsStream {
 		usage, newApiErr := openaichannel.OaiResponsesToChatStreamHandler(c, info, httpResp)
+		if newApiErr == nil {
+			newApiErr = WaiveEmptyStreamFailure(c, info)
+		}
 		if newApiErr != nil {
 			service.ResetStatusCode(newApiErr, statusCodeMappingStr)
 			return usage, newApiErr

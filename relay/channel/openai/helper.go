@@ -1,6 +1,8 @@
 package openai
 
 import (
+	"bytes"
+	"encoding/json"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -13,9 +15,95 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/samber/lo"
+	"github.com/tidwall/gjson"
 
 	"github.com/gin-gonic/gin"
 )
+
+type openAIStreamOutputProbe struct {
+	Choices []struct {
+		Text  json.RawMessage `json:"text"`
+		Delta struct {
+			Content          json.RawMessage `json:"content"`
+			ReasoningContent json.RawMessage `json:"reasoning_content"`
+			Reasoning        json.RawMessage `json:"reasoning"`
+			ReasoningDetails json.RawMessage `json:"reasoning_details"`
+			Refusal          json.RawMessage `json:"refusal"`
+			ToolCalls        json.RawMessage `json:"tool_calls"`
+			FunctionCall     json.RawMessage `json:"function_call"`
+			Audio            json.RawMessage `json:"audio"`
+			Annotations      json.RawMessage `json:"annotations"`
+			Images           json.RawMessage `json:"images"`
+		} `json:"delta"`
+	} `json:"choices"`
+}
+
+func hasNonEmptyJSONValue(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) || bytes.Equal(b, []byte(`""`)) {
+		return false
+	}
+	if len(b) >= 2 && ((b[0] == '[' && b[len(b)-1] == ']') || (b[0] == '{' && b[len(b)-1] == '}')) {
+		return len(bytes.TrimSpace(b[1:len(b)-1])) > 0
+	}
+	return true
+}
+
+// hasOpenAIStreamOutput reports whether an OpenAI Chat Completions or
+// Completions SSE data payload carries generated output rather than role-only,
+// empty-content, keepalive, or usage-only metadata.
+func hasOpenAIStreamOutput(data string) bool {
+	var chunk openAIStreamOutputProbe
+	if err := common.UnmarshalJsonStr(data, &chunk); err != nil {
+		return false
+	}
+	for _, choice := range chunk.Choices {
+		if hasNonEmptyJSONValue(choice.Text) ||
+			hasNonEmptyJSONValue(choice.Delta.Content) ||
+			hasNonEmptyJSONValue(choice.Delta.ReasoningContent) ||
+			hasNonEmptyJSONValue(choice.Delta.Reasoning) ||
+			hasNonEmptyJSONValue(choice.Delta.ReasoningDetails) ||
+			hasNonEmptyJSONValue(choice.Delta.Refusal) ||
+			hasNonEmptyJSONValue(choice.Delta.ToolCalls) ||
+			hasNonEmptyJSONValue(choice.Delta.FunctionCall) ||
+			hasNonEmptyJSONValue(choice.Delta.Audio) ||
+			hasNonEmptyJSONValue(choice.Delta.Annotations) ||
+			hasNonEmptyJSONValue(choice.Delta.Images) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasResponsesStreamOutput reports whether an OpenAI Responses SSE event
+// carries actual generated output rather than lifecycle metadata (response.created,
+// response.in_progress, empty output_item.added).
+func hasResponsesStreamOutput(data string) bool {
+	eventType := gjson.Get(data, "type").String()
+	if strings.HasSuffix(eventType, ".delta") {
+		return gjson.Get(data, "delta").String() != ""
+	}
+	switch eventType {
+	case "response.output_text.done", "response.reasoning_summary_text.done", "response.reasoning_text.done":
+		return gjson.Get(data, "text").String() != ""
+	case "response.refusal.done":
+		return gjson.Get(data, "refusal").String() != ""
+	case "response.function_call_arguments.done":
+		return gjson.Get(data, "arguments").String() != ""
+	case "response.custom_tool_call_input.done":
+		return gjson.Get(data, "input").String() != ""
+	case "response.output_item.added", "response.output_item.done":
+		item := gjson.Get(data, "item")
+		return item.Get("arguments").String() != "" ||
+			item.Get("input").String() != "" ||
+			item.Get("result").String() != "" ||
+			item.Get("content.0.text").String() != "" ||
+			item.Get("content.0.refusal").String() != ""
+	case "response.completed", "response.done", "response.incomplete":
+		return gjson.Get(data, "response.output.#").Int() > 0
+	}
+	return false
+}
 
 // 辅助函数
 func HandleStreamFormat(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {

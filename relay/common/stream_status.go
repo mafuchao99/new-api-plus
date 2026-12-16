@@ -35,10 +35,13 @@ type StreamStatus struct {
 	EndError  error
 	endOnce   sync.Once
 
-	mu         sync.Mutex
-	completed  bool
-	Errors     []StreamErrorEntry
-	ErrorCount int
+	mu             sync.Mutex
+	completed      bool
+	noEvent        bool
+	nonEventText   string
+	noEventWritten int
+	Errors         []StreamErrorEntry
+	ErrorCount     int
 }
 
 func NewStreamStatus() *StreamStatus {
@@ -80,6 +83,51 @@ func (s *StreamStatus) NormalizeCompletedClientGone() {
 		s.EndReason = StreamEndReasonDone
 		s.EndError = nil
 	}
+}
+
+// MarkNoEvent records that the stream ended without any data event, capturing
+// any non-SSE text (such as a JSON error body) and the client bytes written so far.
+func (s *StreamStatus) MarkNoEvent(nonEventText string, written int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noEvent = true
+	s.nonEventText = nonEventText
+	s.noEventWritten = written
+}
+
+// WroteAfterNoEvent reports whether the handler wrote additional bytes to the
+// client after an eventless stream ended.
+func (s *StreamStatus) WroteAfterNoEvent(written int) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.noEvent && written > s.noEventWritten
+}
+
+// EndedWithoutEvent reports whether the upstream ended the stream before
+// sending a single data event (excluding client-side disconnects).
+func (s *StreamStatus) EndedWithoutEvent() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.noEvent && s.EndReason != StreamEndReasonClientGone && s.EndReason != StreamEndReasonPingFail
+}
+
+// NonEventText returns the bounded text sent outside SSE events when no event arrived.
+func (s *StreamStatus) NonEventText() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nonEventText
 }
 
 func (s *StreamStatus) RecordError(msg string) {

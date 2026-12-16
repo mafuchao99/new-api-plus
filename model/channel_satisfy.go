@@ -77,6 +77,22 @@ func ChannelSupportsRequestPath(channel *Channel, requestPath string) bool {
 	return config != nil && config.SupportsPath(requestPath)
 }
 
+// ChannelSupportsResponsesWebSocket reports whether a channel is opted in to
+// and capable of serving the /v1/responses WebSocket relay protocol.
+func ChannelSupportsResponsesWebSocket(channel *Channel, requestPath string) bool {
+	if channel == nil || !channel.GetSetting().ResponsesWebSocketEnabled {
+		return false
+	}
+	switch channel.Type {
+	case constant.ChannelTypeOpenAI, constant.ChannelTypeAzure, constant.ChannelTypeCodex:
+		return true
+	case constant.ChannelTypeAdvancedCustom:
+		return ChannelSupportsRequestPath(channel, requestPath)
+	default:
+		return false
+	}
+}
+
 func isChannelEnabledForGroupModelDB(group string, modelName string, channelID int) bool {
 	var count int64
 	err := DB.Model(&Ability{}).

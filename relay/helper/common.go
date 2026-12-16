@@ -1,12 +1,17 @@
 package helper
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/service"
@@ -15,6 +20,146 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
+
+// streamKeepAliveWriter sends SSE keepalive comments during request preparation
+// and channel retries, handing off cleanly once the stream handler starts writing.
+type streamKeepAliveWriter struct {
+	gin.ResponseWriter
+	mutex       sync.Mutex
+	cancel      context.CancelFunc
+	done        chan struct{}
+	pingContext *gin.Context
+}
+
+func (writer *streamKeepAliveWriter) stop() {
+	writer.cancel()
+	<-writer.done
+}
+
+func (writer *streamKeepAliveWriter) Unwrap() http.ResponseWriter {
+	return writer.ResponseWriter
+}
+
+func (writer *streamKeepAliveWriter) Write(data []byte) (int, error) {
+	writer.stop()
+	return writer.ResponseWriter.Write(data)
+}
+
+func (writer *streamKeepAliveWriter) WriteString(data string) (int, error) {
+	writer.stop()
+	return writer.ResponseWriter.WriteString(data)
+}
+
+func (writer *streamKeepAliveWriter) WriteHeader(status int) {
+	writer.stop()
+	writer.ResponseWriter.WriteHeader(status)
+}
+
+func (writer *streamKeepAliveWriter) WriteHeaderNow() {
+	writer.stop()
+	writer.ResponseWriter.WriteHeaderNow()
+}
+
+func (writer *streamKeepAliveWriter) Flush() {
+	writer.stop()
+	writer.ResponseWriter.Flush()
+}
+
+func (writer *streamKeepAliveWriter) Status() int {
+	writer.mutex.Lock()
+	defer writer.mutex.Unlock()
+	return writer.ResponseWriter.Status()
+}
+
+func (writer *streamKeepAliveWriter) Size() int {
+	writer.mutex.Lock()
+	defer writer.mutex.Unlock()
+	return writer.ResponseWriter.Size()
+}
+
+func (writer *streamKeepAliveWriter) Written() bool {
+	writer.mutex.Lock()
+	defer writer.mutex.Unlock()
+	return writer.ResponseWriter.Written()
+}
+
+func (writer *streamKeepAliveWriter) ping() error {
+	writer.mutex.Lock()
+	defer writer.mutex.Unlock()
+	return PingData(writer.pingContext)
+}
+
+func keepAliveWriter(c *gin.Context) *streamKeepAliveWriter {
+	if c == nil || c.Writer == nil {
+		return nil
+	}
+	if writer, ok := c.Writer.(*streamKeepAliveWriter); ok {
+		return writer
+	}
+	return nil
+}
+
+// StartStreamKeepAlive emits periodic SSE ping comments while preparing or
+// retrying a streaming request. Inner calls reuse an active outer keepalive.
+func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
+	if c == nil || c.Writer == nil {
+		return func() {}
+	}
+	if previous, ok := c.Writer.(*streamKeepAliveWriter); ok {
+		select {
+		case <-previous.done:
+			c.Writer = previous.ResponseWriter
+		default:
+			return func() {}
+		}
+	}
+	if c.Request != nil && c.Request.Context().Err() != nil {
+		return func() {}
+	}
+	if interval <= 0 {
+		interval = DefaultPingInterval
+	}
+	SetEventStreamHeaders(c)
+	parentCtx := context.Background()
+	if c.Request != nil {
+		parentCtx = c.Request.Context()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 120*time.Minute)
+	pingContext := c.Copy()
+	// Ping writes directly to the underlying writer; business writes go through the wrapper and stop keepalive.
+	pingContext.Writer = c.Writer
+	writer := &streamKeepAliveWriter{
+		ResponseWriter: c.Writer,
+		cancel:         cancel,
+		done:           make(chan struct{}),
+		pingContext:    pingContext,
+	}
+	c.Writer = writer
+	go writer.keepAlive(ctx, interval)
+	return writer.stop
+}
+
+func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, interval time.Duration) {
+	defer close(writer.done)
+	defer writer.cancel()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logger.LogDebug(writer.pingContext, "SSE ping goroutine panic recovered: %v", recovered)
+		}
+	}()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if ctx.Err() != nil || writer.ping() != nil {
+				return
+			}
+		}
+	}
+}
 
 func FlushWriter(c *gin.Context) error {
 	return service.FlushResponseWriter(c)
@@ -34,6 +179,7 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
+	c.Writer = wrapStreamResponseWriter(c.Writer)
 }
 
 // Write one complete frame and surface both write and flush failures to the handler.
@@ -78,10 +224,8 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 	return writeSSE(c, resp.Type, string(data))
 }
 
-func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
-	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("data: %s\n", data)})
-	_ = FlushWriter(c)
+func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error {
+	return writeSSE(c, resp.Type, data)
 }
 
 func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {
@@ -120,6 +264,26 @@ func ObjectData(c *gin.Context, object interface{}) error {
 
 func Done(c *gin.Context) {
 	_ = StringData(c, "[DONE]")
+}
+
+// StreamErrorData ends a stream whose response has already started with an
+// error event in the client's protocol.
+func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
+	if apiError == nil {
+		return
+	}
+	common.SetContextKey(c, constant.ContextKeyStreamErrorSent, true)
+	switch format {
+	case types.RelayFormatClaude:
+		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError()})
+	case types.RelayFormatOpenAIResponses:
+		payload := apiError.ToOpenAIError()
+		data, _ := common.Marshal(gin.H{"type": "error", "message": payload.Message, "code": payload.Code, "param": payload.Param})
+		_ = ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "error"}, string(data))
+	default:
+		_ = ObjectData(c, gin.H{"error": apiError.ToOpenAIError()})
+		Done(c)
+	}
 }
 
 func WssString(c *gin.Context, ws *websocket.Conn, str string) error {

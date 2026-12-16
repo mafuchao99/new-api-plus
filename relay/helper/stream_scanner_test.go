@@ -526,3 +526,38 @@ func TestResponsesScannerMultilineBoundaries(t *testing.T) {
 	assert.Equal(t, `{"type":"b"}`, events[2])
 	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
 }
+
+func TestStreamWriteBudgetDeadline(t *testing.T) {
+	var budget StreamWriteBudget
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	// 80 KiB at 8 KiB/s needs 10s + 30s base = 40s.
+	d1 := budget.Deadline(t0, 80<<10)
+	assert.Equal(t, t0.Add(40*time.Second), d1)
+
+	// A follow-up 16 KiB write 2s later carries over remaining drain budget (+2s -> t0+12s+30s).
+	d2 := budget.Deadline(t0.Add(2*time.Second), 16<<10)
+	assert.Equal(t, t0.Add(42*time.Second), d2)
+
+	// After the prior drain window passes, budget resets from current time.
+	tLater := t0.Add(60 * time.Second)
+	d3 := budget.Deadline(tLater, 8<<10)
+	assert.Equal(t, tLater.Add(31*time.Second), d3)
+}
+
+func TestStreamKeepAliveHandoffToScanner(t *testing.T) {
+	c, resp, info := setupStreamTest(t, strings.NewReader("data: {\"ok\":true}\n\ndata: [DONE]\n\n"))
+
+	stopOuter := StartStreamKeepAlive(c, 50*time.Millisecond)
+	defer stopOuter()
+	// Inner call must reuse the outer keepalive without replacing the wrapper.
+	stopInner := StartStreamKeepAlive(c, 50*time.Millisecond)
+	stopInner()
+
+	var received []string
+	StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) {
+		received = append(received, data)
+	})
+	assert.Equal(t, []string{`{"ok":true}`}, received)
+	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+}

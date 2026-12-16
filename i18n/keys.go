@@ -333,3 +333,8 @@ const (
 	MsgCustomOAuthBindingNotFound   = "custom_oauth.binding_not_found"
 	MsgCustomOAuthProviderIdInvalid = "custom_oauth.provider_id_field_invalid"
 )
+
+// Relay stream messages
+const (
+	MsgRelayUpstreamNoOutput = "relay.upstream_no_output"
+)

@@ -62,6 +62,7 @@ func Init() error {
 
 // GetLocalizer returns a localizer for the specified language
 func GetLocalizer(lang string) *i18n.Localizer {
+	_ = Init()
 	lang = normalizeLang(lang)
 
 	mu.RLock()

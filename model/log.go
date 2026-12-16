@@ -127,7 +127,7 @@ func formatUserLogs(logs []*Log, startIdx int) {
 				delete(otherMap, "user_route_ratio_source")
 			}
 		}
-		logs[i].Other = common.MapToJsonStr(otherMap)
+		logs[i].Other = common.PublicErrorFieldsJSON(common.MapToJsonStr(otherMap))
 	}
 	assignDisplayLogIds(logs, startIdx)
 }

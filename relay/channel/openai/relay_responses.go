@@ -187,7 +187,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		case dto.ResponsesOutputTypeItemDone:
 			toolTracker.observeDoneEvent(&streamResponse)
 		}
-	})
+	}, helper.WithFirstResponsePredicate(hasResponsesStreamOutput))
 
 	if streamErr == nil {
 		streamErr = responsesStreamEndError(info, sawTerminal)

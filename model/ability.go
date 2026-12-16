@@ -7,8 +7,6 @@ import (
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 
 	"github.com/samber/lo"
 	"gorm.io/gorm"
@@ -106,6 +104,10 @@ func getChannelQuery(group string, model string, retry int) (*gorm.DB, error) {
 }
 
 func GetChannel(group string, model string, retry int, requestPath string) (*Channel, error) {
+	return GetChannelWithFilter(group, model, retry, requestPath, nil)
+}
+
+func GetChannelWithFilter(group string, model string, retry int, requestPath string, filter func(*Channel) bool) (*Channel, error) {
 	var abilities []Ability
 
 	var err error = nil
@@ -121,7 +123,7 @@ func GetChannel(group string, model string, retry int, requestPath string) (*Cha
 	if err != nil {
 		return nil, err
 	}
-	abilities = filterAbilitiesByRequestPath(abilities, requestPath)
+	abilities = filterAbilities(abilities, requestPath, filter)
 	channel := Channel{}
 	if len(abilities) > 0 {
 		// Randomly choose one
@@ -146,12 +148,10 @@ func GetChannel(group string, model string, retry int, requestPath string) (*Cha
 	return &channel, err
 }
 
-// filterAbilitiesByRequestPath restricts candidates by request path for the DB
-// (non-memory-cache) selection path. Only Advanced Custom (type 58) channels are
-// path-checked: kept only when one of their routes matches requestPath; all other
-// channel types always pass. When requestPath is empty, filtering is skipped.
-func filterAbilitiesByRequestPath(abilities []Ability, requestPath string) []Ability {
-	if requestPath == "" || len(abilities) == 0 {
+// filterAbilities restricts candidates by request path (for Advanced Custom
+// channels) and an optional caller-supplied predicate for the DB selection path.
+func filterAbilities(abilities []Ability, requestPath string, filter func(*Channel) bool) []Ability {
+	if (requestPath == "" && filter == nil) || len(abilities) == 0 {
 		return abilities
 	}
 
@@ -167,27 +167,31 @@ func filterAbilitiesByRequestPath(abilities []Ability, requestPath string) []Abi
 
 	var channels []*Channel
 	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
+		if filter != nil {
+			return nil
+		}
 		// On error, fall back to unfiltered candidates to avoid blocking selection
 		return abilities
 	}
 
-	advancedConfigs := make(map[int]*dto.AdvancedCustomConfig)
+	channelByID := make(map[int]*Channel, len(channels))
 	for _, channel := range channels {
-		if channel.Type == constant.ChannelTypeAdvancedCustom {
-			advancedConfigs[channel.Id] = channel.GetOtherSettings().AdvancedCustom
-		}
+		channelByID[channel.Id] = channel
 	}
 
 	filtered := make([]Ability, 0, len(abilities))
 	for _, ability := range abilities {
-		config, isAdvancedCustom := advancedConfigs[ability.ChannelId]
-		if !isAdvancedCustom {
-			filtered = append(filtered, ability)
+		channel := channelByID[ability.ChannelId]
+		if channel == nil {
 			continue
 		}
-		if config != nil && config.SupportsPath(requestPath) {
-			filtered = append(filtered, ability)
+		if requestPath != "" && !ChannelSupportsRequestPath(channel, requestPath) {
+			continue
 		}
+		if filter != nil && !filter(channel) {
+			continue
+		}
+		filtered = append(filtered, ability)
 	}
 	return filtered
 }

@@ -152,11 +152,13 @@ func (e *NewAPIError) MaskSensitiveError() string {
 	if e.Err == nil {
 		return string(e.errorCode)
 	}
-	errStr := e.Err.Error()
 	if e.errorCode == ErrorCodeCountTokenFailed {
-		return errStr
+		return e.Err.Error()
 	}
-	return common.MaskSensitiveInfo(errStr)
+	if common.IsNetworkError(e.Err) {
+		return common.NetworkErrorMessage
+	}
+	return common.MaskSensitiveInfo(common.PublicErrorText(e.Err.Error()))
 }
 
 func (e *NewAPIError) MaskSensitiveErrorWithStatusCode() string {
@@ -202,7 +204,11 @@ func (e *NewAPIError) ToOpenAIError() OpenAIError {
 		}
 	}
 	if e.errorCode != ErrorCodeCountTokenFailed {
-		result.Message = common.MaskSensitiveInfo(result.Message)
+		if common.IsNetworkError(e.Err) {
+			result.Message = common.NetworkErrorMessage
+		} else {
+			result.Message = common.MaskSensitiveInfo(common.PublicErrorText(result.Message))
+		}
 	}
 	if result.Message == "" {
 		result.Message = string(e.errorType)
@@ -231,7 +237,11 @@ func (e *NewAPIError) ToClaudeError() ClaudeError {
 		}
 	}
 	if e.errorCode != ErrorCodeCountTokenFailed {
-		result.Message = common.MaskSensitiveInfo(result.Message)
+		if common.IsNetworkError(e.Err) {
+			result.Message = common.NetworkErrorMessage
+		} else {
+			result.Message = common.MaskSensitiveInfo(common.PublicErrorText(result.Message))
+		}
 	}
 	if result.Message == "" {
 		result.Message = string(e.errorType)

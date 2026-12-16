@@ -94,12 +94,18 @@ func FlushResponseWriter(c *gin.Context) (err error) {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	// Gin's Flush has no return value. Use the underlying writer when it supports FlushError.
-	if u, ok := c.Writer.(interface{ Unwrap() http.ResponseWriter }); ok {
-		if f, ok := u.Unwrap().(interface{ FlushError() error }); ok {
+	// Gin's Flush has no return value. Walk any ResponseWriter wrappers until
+	// finding an underlying writer that supports FlushError.
+	for rw := http.ResponseWriter(c.Writer); rw != nil; {
+		if f, ok := rw.(interface{ FlushError() error }); ok {
 			c.Writer.WriteHeaderNow()
 			return f.FlushError()
 		}
+		u, ok := rw.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		rw = u.Unwrap()
 	}
 	c.Writer.Flush()
 	return nil

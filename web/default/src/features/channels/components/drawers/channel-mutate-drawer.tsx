@@ -121,6 +121,7 @@ import {
   FIELD_DESCRIPTIONS,
   FIELD_PLACEHOLDERS,
   MODEL_FETCHABLE_TYPES,
+  RESPONSES_WEBSOCKET_SUPPORTED_CHANNEL_TYPES,
 } from '../../constants'
 import { useChannelMutateForm } from '../../hooks/use-channel-mutate-form'
 import {
@@ -219,6 +220,8 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
     values.force_format ||
     values.thinking_to_content ||
     values.pass_through_body_enabled ||
+    values.responses_websocket_enabled ||
+    values.no_charge_empty_failure ||
     values.system_prompt_override ||
     values.claude_beta_query ||
     values.upstream_model_update_check_enabled ||
@@ -3238,6 +3241,60 @@ export function ChannelMutateDrawer({
                                 <FormLabel>{t('Pass Through Body')}</FormLabel>
                                 <FormDescription>
                                   {t('Pass request body directly to upstream')}
+                                </FormDescription>
+                              </div>
+                              <FormControl>
+                                <Switch
+                                  checked={field.value}
+                                  onCheckedChange={field.onChange}
+                                />
+                              </FormControl>
+                            </FormItem>
+                          )}
+                        />
+
+                        {RESPONSES_WEBSOCKET_SUPPORTED_CHANNEL_TYPES.includes(
+                          selectedType
+                        ) && (
+                          <FormField
+                            control={form.control}
+                            name='responses_websocket_enabled'
+                            render={({ field }) => (
+                              <FormItem className='flex items-center justify-between px-4 py-3'>
+                                <div className='space-y-0.5'>
+                                  <FormLabel>
+                                    {t('Responses WebSocket')}
+                                  </FormLabel>
+                                  <FormDescription>
+                                    {t(
+                                      'Allow this channel to serve /v1/responses over WebSocket'
+                                    )}
+                                  </FormDescription>
+                                </div>
+                                <FormControl>
+                                  <Switch
+                                    checked={field.value}
+                                    onCheckedChange={field.onChange}
+                                  />
+                                </FormControl>
+                              </FormItem>
+                            )}
+                          />
+                        )}
+
+                        <FormField
+                          control={form.control}
+                          name='no_charge_empty_failure'
+                          render={({ field }) => (
+                            <FormItem className='flex items-center justify-between px-4 py-3'>
+                              <div className='space-y-0.5'>
+                                <FormLabel>
+                                  {t('Waive charge on empty stream failure')}
+                                </FormLabel>
+                                <FormDescription>
+                                  {t(
+                                    'Refund and fail the attempt when upstream closes a stream before emitting any event'
+                                  )}
                                 </FormDescription>
                               </div>
                               <FormControl>
