@@ -382,3 +382,92 @@ func TestResponsesNonStreamPartialTool(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesFlatStreamErrorPreservesMessageAndCode(t *testing.T) {
+	tests := []struct {
+		name        string
+		event       string
+		wantMessage string
+		wantCode    string
+	}{
+		{
+			name:        "top-level message and code",
+			event:       `{"type":"error","code":"server_error","message":"Upstream HTTP/2 stream failed","param":null}`,
+			wantMessage: "Upstream HTTP/2 stream failed",
+			wantCode:    "server_error",
+		},
+		{
+			name:        "top-level code without message",
+			event:       `{"type":"error","code":"rate_limit_exceeded"}`,
+			wantMessage: "responses stream failed: error (code=rate_limit_exceeded)",
+			wantCode:    "rate_limit_exceeded",
+		},
+	}
+
+	for _, tc := range tests {
+		for _, format := range []types.RelayFormat{types.RelayFormatOpenAIResponses, types.RelayFormatOpenAI} {
+			t.Run(tc.name+"/"+string(format), func(t *testing.T) {
+				_, _, err, _ := relayResponsesEvents(t, format, tc.event)
+				require.NotNil(t, err)
+				assert.Equal(t, http.StatusBadGateway, err.StatusCode)
+				assert.True(t, types.IsSkipRetryError(err))
+				assert.Equal(t, tc.wantMessage, err.Error())
+				assert.Equal(t, tc.wantCode, string(err.GetErrorCode()))
+			})
+		}
+	}
+}
+
+func TestResponsesCustomToolTrailingWhitespaceTrimAllowed(t *testing.T) {
+	deltaWithTrailingNewlines := `{"type":"response.custom_tool_call_input.delta","item_id":"ct","delta":"text('测试😀')\n\n"}`
+	doneTrimmed := `{"type":"response.custom_tool_call_input.done","item_id":"ct","input":"text('测试😀')"}`
+	itemDoneTrimmed := `{"type":"response.output_item.done","item":` + customItem + `}`
+
+	// Both native passthrough and Chat conversion should accept trailing whitespace trimmed by upstream snapshots.
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAIResponses, types.RelayFormatOpenAI} {
+		t.Run("trimmed_trailing_whitespace/"+string(format), func(t *testing.T) {
+			body, usage, err, _ := relayResponsesEvents(t, format, customAdded, deltaWithTrailingNewlines, doneTrimmed, itemDoneTrimmed, customTerminal)
+			require.Nil(t, err)
+			require.NotNil(t, usage)
+			assert.Positive(t, usage.CompletionTokens)
+			if format == types.RelayFormatOpenAIResponses {
+				assert.Contains(t, body, "response.completed")
+			} else {
+				assert.Contains(t, body, `"finish_reason":"tool_calls"`)
+				assert.Contains(t, body, "[DONE]")
+			}
+		})
+	}
+
+	// Trailing whitespace trim should not invoke the passthrough mismatch callback,
+	// whereas non-whitespace suffix truncation still triggers it.
+	var mismatchEvents []string
+	calls := responsesCalls{
+		onInputMismatch: func(eventType, kind string, index int, received, snapshot string) {
+			mismatchEvents = append(mismatchEvents, eventType)
+		},
+	}
+	for _, raw := range []string{customAdded, deltaWithTrailingNewlines, doneTrimmed} {
+		var evt dto.ResponsesStreamResponse
+		require.NoError(t, common.UnmarshalJsonStr(raw, &evt))
+		_, err := calls.observe(&evt)
+		require.NoError(t, err)
+	}
+	assert.Empty(t, mismatchEvents)
+
+	nonWSDiffDelta := `{"type":"response.custom_tool_call_input.delta","item_id":"ct2","delta":"text('a')\n/"}`
+	nonWSAdded := strings.NewReplacer(`"ct"`, `"ct2"`, `"call_id":"a"`, `"call_id":"b"`).Replace(customAdded)
+	nonWSDone := `{"type":"response.custom_tool_call_input.done","item_id":"ct2","input":"text('a')"}`
+	for _, raw := range []string{nonWSAdded, nonWSDiffDelta, nonWSDone} {
+		var evt dto.ResponsesStreamResponse
+		require.NoError(t, common.UnmarshalJsonStr(raw, &evt))
+		_, err := calls.observe(&evt)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []string{"response.custom_tool_call_input.done"}, mismatchEvents)
+
+	// Chat conversion still rejects non-whitespace suffix mismatch.
+	_, _, chatErr, _ := relayResponsesEvents(t, types.RelayFormatOpenAI, nonWSAdded, nonWSDiffDelta, nonWSDone, completedWithUsage)
+	require.NotNil(t, chatErr)
+	assert.Contains(t, chatErr.Error(), "Responses tool input mismatch")
+}

@@ -132,12 +132,21 @@ func (cs *responsesCalls) observe(e *dto.ResponsesStreamResponse) (*responsesCal
 			if call.complete && e.Type == "response.function_call_arguments.done" {
 				return call, nil
 			}
-			if cs.onInputMismatch == nil {
-				return nil, fmt.Errorf("Responses tool input mismatch at index %d (received %d bytes, snapshot %d bytes)", call.index, len(received), len(full))
+			// Upstream Responses custom_tool_call snapshots commonly trim trailing whitespace
+			// (such as trailing newlines) that appeared in streamed deltas.
+			if call.kind == "custom_tool_call" && full != "" && strings.HasPrefix(received, full) && strings.TrimSpace(received[len(full):]) == "" {
+				if call.sent <= len(full) {
+					call.args.Reset()
+					call.args.WriteString(full)
+				}
+			} else {
+				if cs.onInputMismatch == nil {
+					return nil, fmt.Errorf("Responses tool input mismatch at index %d (received %d bytes, snapshot %d bytes)", call.index, len(received), len(full))
+				}
+				cs.onInputMismatch(e.Type, call.kind, call.index, received, full)
+				call.args.Reset()
+				call.args.WriteString(full)
 			}
-			cs.onInputMismatch(e.Type, call.kind, call.index, received, full)
-			call.args.Reset()
-			call.args.WriteString(full)
 		} else {
 			call.args.WriteString(full[len(received):])
 		}

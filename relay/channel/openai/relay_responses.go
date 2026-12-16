@@ -93,6 +93,20 @@ func responsesStreamError(event *dto.ResponsesStreamResponse) *types.NewAPIError
 		return types.WithOpenAIError(*upstream, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 	}
 	if failed {
+		msg := common.JsonRawMessageToString(event.Message)
+		param := common.JsonRawMessageToString(event.Param)
+		if msg != "" || event.Code != nil || param != "" {
+			if msg == "" && event.Code != nil {
+				msg = fmt.Sprintf("responses stream failed: %s (code=%v)", event.Type, event.Code)
+			} else if msg == "" {
+				msg = fmt.Sprintf("responses stream failed: %s", event.Type)
+			}
+			return types.WithOpenAIError(types.OpenAIError{
+				Code:    event.Code,
+				Message: msg,
+				Param:   param,
+			}, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
 		return types.NewOpenAIError(fmt.Errorf("responses stream failed: %s", event.Type), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 	}
 	return nil

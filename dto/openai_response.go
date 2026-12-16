@@ -450,6 +450,9 @@ type ResponsesStreamResponse struct {
 	Usage     *ResponsesUsage          `json:"usage,omitempty"`
 	Arguments json.RawMessage          `json:"arguments,omitempty"`
 	Error     any                      `json:"error,omitempty"`
+	Code      any                      `json:"code,omitempty"`
+	Message   json.RawMessage          `json:"message,omitempty"`
+	Param     json.RawMessage          `json:"param,omitempty"`
 	Type      string                   `json:"type"`
 	Response  *OpenAIResponsesResponse `json:"response,omitempty"`
 	Delta     string                   `json:"delta,omitempty"`
