@@ -126,6 +126,7 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 		select {
 		case <-done:
+			info.StreamStatus.NormalizeCompletedClientGone()
 			if info.StreamStatus.IsNormalEnd() && !info.StreamStatus.HasErrors() {
 				logger.LogInfo(c, fmt.Sprintf("stream ended: %s", info.StreamStatus.Summary()))
 			} else {

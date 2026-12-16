@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -179,4 +180,35 @@ func TestStreamStatus_Summary_NilSafe(t *testing.T) {
 	t.Parallel()
 	var s *StreamStatus
 	assert.Equal(t, "StreamStatus<nil>", s.Summary())
+}
+
+func TestStreamStatus_NormalizeCompletedClientGone(t *testing.T) {
+	t.Parallel()
+
+	t.Run("completed and canceled without errors normalizes to done", func(t *testing.T) {
+		s := NewStreamStatus()
+		s.MarkCompleted()
+		s.SetEndReason(StreamEndReasonClientGone, context.Canceled)
+		s.NormalizeCompletedClientGone()
+		assert.Equal(t, StreamEndReasonDone, s.EndReason)
+		assert.Nil(t, s.EndError)
+		assert.True(t, s.IsNormalEnd())
+	})
+
+	t.Run("incomplete stream stays client_gone", func(t *testing.T) {
+		s := NewStreamStatus()
+		s.SetEndReason(StreamEndReasonClientGone, context.Canceled)
+		s.NormalizeCompletedClientGone()
+		assert.Equal(t, StreamEndReasonClientGone, s.EndReason)
+		assert.ErrorIs(t, s.EndError, context.Canceled)
+	})
+
+	t.Run("completed stream with prior error stays client_gone", func(t *testing.T) {
+		s := NewStreamStatus()
+		s.RecordError("prior error")
+		s.MarkCompleted()
+		s.SetEndReason(StreamEndReasonClientGone, context.Canceled)
+		s.NormalizeCompletedClientGone()
+		assert.Equal(t, StreamEndReasonClientGone, s.EndReason)
+	})
 }

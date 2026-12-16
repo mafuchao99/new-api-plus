@@ -102,6 +102,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		finishReason     string
 		usageText        strings.Builder
 		sentStart        bool
+		sawEvent         bool
 		sawToolCall      bool
 		streamErr        *types.NewAPIError
 	)
@@ -257,6 +258,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			sr.Stop(streamErr)
 			return
 		}
+		sawEvent = true
 
 		if streamErr = responsesStreamError(&streamResp); streamErr != nil {
 			counts.MergeEvent(&streamResp)
@@ -399,7 +401,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		outputText = calls.usageText(outputText)
 	}
 	var usage *dto.Usage
-	if finishReason == "" && outputText == "" && !counts.HasAnyCount() {
+	if finishReason == "" && outputText == "" && !counts.HasAnyCount() && !(clientGone && sawEvent) {
 		// An empty stream gives no evidence of a completed request.
 		usage = counts.ToUsage()
 	} else {

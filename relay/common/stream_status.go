@@ -1,6 +1,8 @@
 package common
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -29,11 +31,12 @@ type StreamErrorEntry struct {
 }
 
 type StreamStatus struct {
-	EndReason  StreamEndReason
-	EndError   error
-	endOnce    sync.Once
+	EndReason StreamEndReason
+	EndError  error
+	endOnce   sync.Once
 
 	mu         sync.Mutex
+	completed  bool
 	Errors     []StreamErrorEntry
 	ErrorCount int
 }
@@ -47,9 +50,36 @@ func (s *StreamStatus) SetEndReason(reason StreamEndReason, err error) {
 		return
 	}
 	s.endOnce.Do(func() {
+		s.mu.Lock()
 		s.EndReason = reason
 		s.EndError = err
+		s.mu.Unlock()
 	})
+}
+
+// MarkCompleted records that a terminal response event has been delivered to the client.
+func (s *StreamStatus) MarkCompleted() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.completed = true
+	s.mu.Unlock()
+}
+
+// NormalizeCompletedClientGone upgrades a post-completion client cancellation
+// (e.g. client closing the connection right after receiving response.completed)
+// to StreamEndReasonDone when no stream errors occurred.
+func (s *StreamStatus) NormalizeCompletedClientGone() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.completed && s.EndReason == StreamEndReasonClientGone && errors.Is(s.EndError, context.Canceled) && s.ErrorCount == 0 {
+		s.EndReason = StreamEndReasonDone
+		s.EndError = nil
+	}
 }
 
 func (s *StreamStatus) RecordError(msg string) {

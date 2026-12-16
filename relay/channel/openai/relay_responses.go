@@ -129,6 +129,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	var responseTextBuilder strings.Builder
 	var toolTracker responsesBuiltInToolTracker
 	var lastTerminalResp *dto.OpenAIResponsesResponse
+	var sawEvent bool
 	var sawTerminal bool
 	var streamErr *types.NewAPIError
 
@@ -142,6 +143,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			sr.Stop(streamErr)
 			return
 		}
+		sawEvent = true
 		if _, err := calls.observe(&streamResponse); err != nil {
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 			sr.Stop(streamErr)
@@ -172,13 +174,14 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		switch streamResponse.Type {
 		case "response.completed", "response.incomplete", "response.done":
 			sawTerminal = true
+			info.StreamStatus.MarkCompleted()
 			if streamResponse.Response != nil {
 				if lastTerminalResp == nil || len(lastTerminalResp.Output) == 0 {
 					lastTerminalResp = streamResponse.Response
 				}
 				toolTracker.observeOutput(streamResponse.Response.Output)
 			}
-		case "response.output_text.delta", "response.refusal.delta", "response.reasoning_summary_text.delta":
+		case "response.output_text.delta", "response.refusal.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 			// 处理输出文本
 			responseTextBuilder.WriteString(streamResponse.Delta)
 		case dto.ResponsesOutputTypeItemDone:
@@ -203,7 +206,8 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		outputText = responsesMessageText(lastTerminalResp)
 	}
 	outputText = calls.usageText(outputText)
-	if !counts.HasAnyCount() && !sawTerminal && outputText == "" {
+	clientGone := info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone
+	if !counts.HasAnyCount() && !sawTerminal && outputText == "" && !(clientGone && sawEvent) {
 		return counts.ToUsage(), nil
 	}
 	return resolveResponsesUsage(c, info, &counts, outputText), nil

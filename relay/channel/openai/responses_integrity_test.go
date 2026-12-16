@@ -471,3 +471,127 @@ func TestResponsesCustomToolTrailingWhitespaceTrimAllowed(t *testing.T) {
 	require.NotNil(t, chatErr)
 	assert.Contains(t, chatErr.Error(), "Responses tool input mismatch")
 }
+
+type notifyMatchWriteRecorder struct {
+	*httptest.ResponseRecorder
+	needle string
+	wrote  chan struct{}
+	once   sync.Once
+}
+
+func (r *notifyMatchWriteRecorder) Write(p []byte) (int, error) {
+	n, err := r.ResponseRecorder.Write(p)
+	if n > 0 && (r.needle == "" || strings.Contains(string(p), r.needle)) {
+		r.once.Do(func() { close(r.wrote) })
+	}
+	return n, err
+}
+
+func TestResponsesClientGonePromptBillingAndCompletedNormalization(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+
+	t.Run("client_gone after response.created bills estimated prompt tokens", func(t *testing.T) {
+		for _, format := range []types.RelayFormat{types.RelayFormatOpenAIResponses, types.RelayFormatOpenAI} {
+			t.Run(string(format), func(t *testing.T) {
+				wrote := make(chan struct{})
+				rec := &notifyMatchWriteRecorder{
+					ResponseRecorder: httptest.NewRecorder(),
+					needle:           "response.created",
+					wrote:            wrote,
+				}
+				c, _ := gin.CreateTestContext(rec)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+				info := &relaycommon.RelayInfo{
+					IsStream:        true,
+					RelayFormat:     format,
+					OriginModelName: "gpt-6.3-astra",
+					ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+				}
+				info.SetEstimatePromptTokens(24)
+
+				pr, pw := io.Pipe()
+				go func() {
+					_, _ = pw.Write([]byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\"}}\n\n"))
+					if format == types.RelayFormatOpenAIResponses {
+						<-wrote
+					} else {
+						// Chat conversion does not emit bytes on response.created; push enough
+						// harmless events to exceed dataChan's buffer (10) so response.created is processed.
+						for i := 0; i < 12; i++ {
+							_, _ = pw.Write([]byte("data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n"))
+						}
+					}
+					cancel()
+					// Keep the upstream pipe open until handler cleanup closes resp.Body on cancellation.
+					_, _ = pw.Write([]byte("data: {\"type\":\"response.in_progress\"}\n\n"))
+					_ = pw.Close()
+				}()
+
+				resp := &http.Response{StatusCode: http.StatusOK, Body: pr}
+				var (
+					u   *dto.Usage
+					err *types.NewAPIError
+				)
+				if format == types.RelayFormatOpenAIResponses {
+					u, err = OaiResponsesStreamHandler(c, info, resp)
+				} else {
+					u, err = OaiResponsesToChatStreamHandler(c, info, resp)
+				}
+				require.Nil(t, err)
+				require.NotNil(t, u)
+				assert.Equal(t, 24, u.PromptTokens)
+				assert.Zero(t, u.CompletionTokens)
+				assert.Equal(t, 24, u.TotalTokens)
+				require.NotNil(t, info.StreamStatus)
+				assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+			})
+		}
+	})
+
+	t.Run("disconnect right after response.completed normalizes to done", func(t *testing.T) {
+		wrote := make(chan struct{})
+		rec := &notifyMatchWriteRecorder{
+			ResponseRecorder: httptest.NewRecorder(),
+			needle:           "response.completed",
+			wrote:            wrote,
+		}
+		c, _ := gin.CreateTestContext(rec)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+		info := &relaycommon.RelayInfo{
+			IsStream:        true,
+			RelayFormat:     types.RelayFormatOpenAIResponses,
+			OriginModelName: "gpt-6.3-astra",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+		}
+		info.SetEstimatePromptTokens(24)
+
+		pr, pw := io.Pipe()
+		go func() {
+			_, _ = pw.Write([]byte("data: " + completedWithUsage + "\n\n"))
+			<-wrote
+			cancel()
+			// Block without sending [DONE] or EOF so the stream exits via client cancellation,
+			// exercising NormalizeCompletedClientGone once handler cleanup closes resp.Body.
+			_, _ = pw.Write([]byte(": keep-open\n\n"))
+			_ = pw.Close()
+		}()
+
+		resp := &http.Response{StatusCode: http.StatusOK, Body: pr}
+		u, err := OaiResponsesStreamHandler(c, info, resp)
+		require.Nil(t, err)
+		require.NotNil(t, u)
+		assert.Equal(t, 100, u.PromptTokens)
+		assert.Equal(t, 5, u.CompletionTokens)
+		assert.Equal(t, 105, u.TotalTokens)
+		require.NotNil(t, info.StreamStatus)
+		assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+		assert.Nil(t, info.StreamStatus.EndError)
+		assert.True(t, info.StreamStatus.IsNormalEnd())
+	})
+}
