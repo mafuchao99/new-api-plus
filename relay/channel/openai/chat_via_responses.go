@@ -375,7 +375,8 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if streamErr == nil {
 		streamErr = responsesStreamEndError(info, finishReason != "")
 	}
-	if streamErr == nil {
+	clientGone := info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone
+	if streamErr == nil && !clientGone {
 		for _, call := range calls.ordered {
 			if !sendCall(call, true) {
 				break
@@ -403,6 +404,10 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		usage = counts.ToUsage()
 	} else {
 		usage = resolveResponsesUsage(c, info, &counts, outputText)
+	}
+	if clientGone {
+		toolTracker.apply(c, info)
+		return usage, nil
 	}
 	if !sendStartIfNeeded() {
 		return counts.ToUsage(), streamErr

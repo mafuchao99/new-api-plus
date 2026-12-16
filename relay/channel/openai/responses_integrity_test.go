@@ -1,10 +1,12 @@
 package openai
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -99,12 +101,22 @@ func TestResponsesCustomToolIntegrity(t *testing.T) {
 			assert.Contains(t, body, `"finish_reason":"tool_calls"`)
 		}
 	}
-	body, u, err, _ := relayResponsesEvents(t, types.RelayFormatOpenAIResponses, customAdded, customDelta, strings.Replace(customTerminal, "测试", "不同", 1))
-	require.NotNil(t, err)
-	assert.True(t, types.IsSkipRetryError(err))
-	assert.Zero(t, u.TotalTokens)
-	assert.NotContains(t, body, "response.completed")
-	assert.NotContains(t, err.Error(), "测试")
+	// Native Responses passthrough forwards snapshot events instead of aborting on delta/snapshot mismatch.
+	mismatchedTerminal := strings.Replace(customTerminal, "测试", "不同", 1)
+	body, u, err, sent := relayResponsesEvents(t, types.RelayFormatOpenAIResponses, customAdded, customDelta, mismatchedTerminal)
+	require.Nil(t, err)
+	assert.False(t, sent)
+	assert.Contains(t, body, "data: "+mismatchedTerminal+"\n\n")
+	require.NotNil(t, u)
+	assert.Equal(t, service.EstimateTokenByModel("gpt-6.3-astra", "exectext('不同😀')"), u.CompletionTokens)
+
+	// Chat conversion still rejects mismatched snapshots because deltas were already emitted to the client.
+	chatBody, chatU, chatErr, _ := relayResponsesEvents(t, types.RelayFormatOpenAI, customAdded, customDelta, mismatchedTerminal)
+	require.NotNil(t, chatErr)
+	assert.True(t, types.IsSkipRetryError(chatErr))
+	assert.Zero(t, chatU.TotalTokens)
+	assert.NotContains(t, chatBody, "[DONE]")
+	assert.NotContains(t, chatErr.Error(), "测试")
 }
 
 type interruptedToolReader struct{}
@@ -197,12 +209,22 @@ func TestResponsesMultilineToolEvent(t *testing.T) {
 
 func TestResponsesRejectsCorruptToolInput(t *testing.T) {
 	for _, format := range []types.RelayFormat{types.RelayFormatOpenAIResponses, types.RelayFormatOpenAI} {
-		for _, tc := range []struct{ name, delta, terminal string }{
-			{"empty snapshot", customDelta, strings.Replace(customTerminal, "text('测试😀')", "", 1)},
-			{"invalid UTF-8", strings.Replace(customDelta, "测试", "\xff", 1), completedWithUsage},
+		for _, tc := range []struct {
+			name, delta, terminal string
+			passthroughAllowed    bool
+		}{
+			{"empty snapshot", customDelta, strings.Replace(customTerminal, "text('测试😀')", "", 1), true},
+			{"invalid UTF-8", strings.Replace(customDelta, "测试", "\xff", 1), completedWithUsage, false},
 		} {
 			t.Run(tc.name+"/"+string(format), func(t *testing.T) {
 				body, usage, err, _ := relayResponsesEvents(t, format, customAdded, tc.delta, tc.terminal)
+				if format == types.RelayFormatOpenAIResponses && tc.passthroughAllowed {
+					require.Nil(t, err)
+					assert.Contains(t, body, "response.completed")
+					require.NotNil(t, usage)
+					assert.Equal(t, service.EstimateTokenByModel("gpt-6.3-astra", "exec"), usage.CompletionTokens)
+					return
+				}
 				require.NotNil(t, err)
 				assert.True(t, types.IsSkipRetryError(err))
 				assert.Zero(t, usage.TotalTokens)
@@ -213,6 +235,95 @@ func TestResponsesRejectsCorruptToolInput(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestFormatResponsesToolInputMismatchRedactsPayload(t *testing.T) {
+	received := `{"secret":"very-sensitive-body-12345","cmd":"ls"}` + "\n"
+	snapshot := `{"secret":"very-sensitive-body-12345","cmd":"ls"}`
+	msg := formatResponsesToolInputMismatch("response.function_call_arguments.done", "function_call", 0, received, snapshot)
+	assert.Contains(t, msg, "event=response.function_call_arguments.done")
+	assert.Contains(t, msg, "kind=function_call")
+	assert.Contains(t, msg, "diff=+1")
+	assert.Contains(t, msg, "trim_equal=true")
+	assert.Contains(t, msg, "ws_equal=true")
+	assert.Contains(t, msg, "snapshot_prefix=true")
+	assert.Contains(t, msg, "0a")
+	assert.NotContains(t, msg, "very-sensitive-body")
+}
+
+type notifyFirstWriteRecorder struct {
+	*httptest.ResponseRecorder
+	wrote chan struct{}
+	once  sync.Once
+}
+
+func (r *notifyFirstWriteRecorder) Write(p []byte) (int, error) {
+	n, err := r.ResponseRecorder.Write(p)
+	if n > 0 && strings.Contains(string(p), "partial output") {
+		r.once.Do(func() { close(r.wrote) })
+	}
+	return n, err
+}
+
+func TestResponsesClientGoneEstimatesPartialUsageWithout502(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAIResponses, types.RelayFormatOpenAI} {
+		t.Run("partial/"+string(format), func(t *testing.T) {
+			wrote := make(chan struct{})
+			rec := &notifyFirstWriteRecorder{
+				ResponseRecorder: httptest.NewRecorder(),
+				wrote:            wrote,
+			}
+			c, _ := gin.CreateTestContext(rec)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+			info := &relaycommon.RelayInfo{
+				IsStream:        true,
+				RelayFormat:     format,
+				OriginModelName: "gpt-6.3-astra",
+				ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+			}
+			info.SetEstimatePromptTokens(24)
+
+			pr, pw := io.Pipe()
+			go func() {
+				_, _ = pw.Write([]byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial output\"}\n\n"))
+				<-wrote
+				cancel()
+				// Keep the upstream pipe open briefly until the handler closes resp.Body on client cancellation.
+				_, _ = pw.Write([]byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"ignored\"}\n\n"))
+				_ = pw.Close()
+			}()
+
+			resp := &http.Response{StatusCode: http.StatusOK, Body: pr}
+			var (
+				u   *dto.Usage
+				err *types.NewAPIError
+			)
+			if format == types.RelayFormatOpenAIResponses {
+				u, err = OaiResponsesStreamHandler(c, info, resp)
+			} else {
+				u, err = OaiResponsesToChatStreamHandler(c, info, resp)
+			}
+			require.Nil(t, err)
+			require.NotNil(t, u)
+			assert.Equal(t, 24, u.PromptTokens)
+			assert.Positive(t, u.CompletionTokens)
+		})
+	}
+
+	t.Run("terminal_then_client_gone", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			StreamStatus: relaycommon.NewStreamStatus(),
+		}
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, context.Canceled)
+		assert.Nil(t, responsesStreamEndError(info, true))
+		assert.Nil(t, responsesStreamEndError(info, false))
+	})
 }
 
 func TestResponsesIncompleteMessagesTool(t *testing.T) {

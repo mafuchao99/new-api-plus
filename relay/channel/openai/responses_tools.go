@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"strings"
@@ -24,9 +25,10 @@ type responsesCall struct {
 }
 
 type responsesCalls struct {
-	ordered      []*responsesCall
-	byID, byItem map[string]*responsesCall
-	byIndex      map[int]*responsesCall
+	ordered         []*responsesCall
+	byID, byItem    map[string]*responsesCall
+	byIndex         map[int]*responsesCall
+	onInputMismatch func(eventType, kind string, index int, received, snapshot string)
 }
 
 // observe reconciles a delta or a full snapshot. A snapshot can supply a missing
@@ -124,14 +126,21 @@ func (cs *responsesCalls) observe(e *dto.ResponsesStreamResponse) (*responsesCal
 		call.args.WriteString(delta)
 	}
 	if full != "" || explicitEmptyInput {
-		if !strings.HasPrefix(full, call.args.String()) {
+		received := call.args.String()
+		if !strings.HasPrefix(full, received) {
 			// A duplicate arguments.done is not allowed to replace a confirmed value.
 			if call.complete && e.Type == "response.function_call_arguments.done" {
 				return call, nil
 			}
-			return nil, fmt.Errorf("Responses tool input mismatch at index %d (received %d bytes, snapshot %d bytes)", call.index, call.args.Len(), len(full))
+			if cs.onInputMismatch == nil {
+				return nil, fmt.Errorf("Responses tool input mismatch at index %d (received %d bytes, snapshot %d bytes)", call.index, len(received), len(full))
+			}
+			cs.onInputMismatch(e.Type, call.kind, call.index, received, full)
+			call.args.Reset()
+			call.args.WriteString(full)
+		} else {
+			call.args.WriteString(full[len(received):])
 		}
-		call.args.WriteString(full[call.args.Len():])
 	}
 	if done {
 		call.complete = true
@@ -169,8 +178,50 @@ func (cs *responsesCalls) usageText(text string) string {
 	return b.String()
 }
 
+func formatResponsesToolInputMismatch(eventType, kind string, index int, received, snapshot string) string {
+	limit := min(len(received), len(snapshot))
+	diffAt := 0
+	for diffAt < limit && received[diffAt] == snapshot[diffAt] {
+		diffAt++
+	}
+	recWin := received[max(0, diffAt-4):min(len(received), diffAt+4)]
+	snapWin := snapshot[max(0, diffAt-4):min(len(snapshot), diffAt+4)]
+
+	wsEqual := true
+	for i, j := 0, 0; ; i, j = i+1, j+1 {
+		for i < len(received) && (received[i] == ' ' || received[i] == '\t' || received[i] == '\r' || received[i] == '\n') {
+			i++
+		}
+		for j < len(snapshot) && (snapshot[j] == ' ' || snapshot[j] == '\t' || snapshot[j] == '\r' || snapshot[j] == '\n') {
+			j++
+		}
+		if i == len(received) || j == len(snapshot) {
+			wsEqual = i == len(received) && j == len(snapshot)
+			break
+		}
+		if received[i] != snapshot[j] {
+			wsEqual = false
+			break
+		}
+	}
+
+	return fmt.Sprintf(
+		"Responses tool input mismatch (passthrough): event=%s kind=%s index=%d received=%d snapshot=%d diff=%+d diff_at=%d trim_equal=%t ws_equal=%t snapshot_prefix=%t snapshot_suffix=%t rec_win=%q (%s) snap_win=%q (%s)",
+		eventType, kind, index, len(received), len(snapshot), len(received)-len(snapshot), diffAt,
+		strings.TrimSpace(received) == strings.TrimSpace(snapshot),
+		wsEqual,
+		strings.HasPrefix(received, snapshot),
+		strings.HasSuffix(received, snapshot),
+		recWin, hex.EncodeToString([]byte(recWin)),
+		snapWin, hex.EncodeToString([]byte(snapWin)),
+	)
+}
+
 func responsesStreamEndError(info *relaycommon.RelayInfo, terminal bool) *types.NewAPIError {
 	status := info.StreamStatus
+	if status != nil && status.EndReason == relaycommon.StreamEndReasonClientGone && !status.HasErrors() {
+		return nil
+	}
 	if status.IsNormalEnd() && !status.HasErrors() && (terminal || (status.EndReason == relaycommon.StreamEndReasonDone && info.ReceivedResponseCount == 0)) {
 		return nil
 	}

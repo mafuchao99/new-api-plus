@@ -107,7 +107,11 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	defer service.CloseResponseBodyGracefully(resp)
 
 	var counts dto.ResponsesUsage
-	var calls responsesCalls
+	calls := responsesCalls{
+		onInputMismatch: func(eventType, kind string, index int, received, snapshot string) {
+			logger.LogWarn(c, formatResponsesToolInputMismatch(eventType, kind, index, received, snapshot))
+		},
+	}
 	var responseTextBuilder strings.Builder
 	var toolTracker responsesBuiltInToolTracker
 	var lastTerminalResp *dto.OpenAIResponsesResponse
