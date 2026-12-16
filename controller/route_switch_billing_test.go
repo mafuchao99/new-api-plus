@@ -484,3 +484,241 @@ func TestRouteSwitchPreservesBillingOutsideTriggeredSlot(t *testing.T) {
 	require.NoError(t, editedToken.UpdateWithRouteOverrides(nil))
 	requireChannel(relayContext(tokens[0].Id), channels[0].Id, lines[0].Id)
 }
+
+func TestRouteSwitchRespectsLockedTokens(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("SQL_DSN", "")
+	t.Setenv("LOG_SQL_DSN", "")
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	oldPath, oldMaster := common.SQLitePath, common.IsMasterNode
+	oldRedis := common.RedisEnabled
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMainType, oldLogType)
+		common.SQLitePath, common.IsMasterNode = oldPath, oldMaster
+		common.RedisEnabled = oldRedis
+		service.InvalidateRouteSwitchRules()
+	})
+	common.SQLitePath = filepath.Join(t.TempDir(), "route-switch-lock.db")
+	common.IsMasterNode = false
+	common.RedisEnabled = false
+	require.NoError(t, model.InitDB())
+	sqlDB, err := model.DB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.User{}, &model.Token{}, &model.Channel{},
+		&model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineModelPrice{}, &model.ChannelRouteBinding{},
+		&model.ApiKeyRouteOverride{}, &model.RouteSwitchRule{}, &model.RouteSwitchRecord{}, &model.RouteSwitchOverride{},
+	))
+	service.InvalidateRouteSwitchRules()
+
+	slotA := model.RouteSlot{Name: "Slot A", Code: "slot-a-lock-test", Enabled: true, Sort: 1}
+	slotB := model.RouteSlot{Name: "Slot B", Code: "slot-b-lock-test", Enabled: true, Sort: 2}
+	require.NoError(t, model.DB.Create(&slotA).Error)
+	require.NoError(t, model.DB.Create(&slotB).Error)
+
+	lines := []model.RouteLine{
+		{Name: "A1", Code: "a1-lock-test", Enabled: true, Visible: true, SlotId: &slotA.Id},
+		{Name: "A2", Code: "a2-lock-test", Enabled: true, Visible: true, SlotId: &slotA.Id},
+		{Name: "A3", Code: "a3-lock-test", Enabled: true, Visible: true, SlotId: &slotA.Id},
+		{Name: "B1", Code: "b1-lock-test", Enabled: true, Visible: true, SlotId: &slotB.Id},
+		{Name: "B2", Code: "b2-lock-test", Enabled: true, Visible: true, SlotId: &slotB.Id},
+	}
+	require.NoError(t, model.DB.Create(&lines).Error)
+	require.NoError(t, model.DB.Model(&slotA).Update("default_route_line_id", lines[0].Id).Error)
+	require.NoError(t, model.DB.Model(&slotB).Update("default_route_line_id", lines[3].Id).Error)
+
+	channels := []model.Channel{
+		{Name: "Ch-A1", Key: "k-a1", Type: constant.ChannelTypeOpenAI, Models: "gpt-a", Status: common.ChannelStatusEnabled},
+		{Name: "Ch-A2", Key: "k-a2", Type: constant.ChannelTypeOpenAI, Models: "gpt-a", Status: common.ChannelStatusEnabled},
+		{Name: "Ch-A3", Key: "k-a3", Type: constant.ChannelTypeOpenAI, Models: "gpt-a", Status: common.ChannelStatusEnabled},
+		{Name: "Ch-B1", Key: "k-b1", Type: constant.ChannelTypeOpenAI, Models: "gpt-b", Status: common.ChannelStatusEnabled},
+		{Name: "Ch-B2", Key: "k-b2", Type: constant.ChannelTypeOpenAI, Models: "gpt-b", Status: common.ChannelStatusEnabled},
+	}
+	require.NoError(t, model.DB.Create(&channels).Error)
+	require.NoError(t, model.DB.Create(&[]model.ChannelRouteBinding{
+		{RouteLineId: lines[0].Id, ChannelId: channels[0].Id, Enabled: true, Weight: 1},
+		{RouteLineId: lines[1].Id, ChannelId: channels[1].Id, Enabled: true, Weight: 1},
+		{RouteLineId: lines[2].Id, ChannelId: channels[2].Id, Enabled: true, Weight: 1},
+		{RouteLineId: lines[3].Id, ChannelId: channels[3].Id, Enabled: true, Weight: 1},
+		{RouteLineId: lines[4].Id, ChannelId: channels[4].Id, Enabled: true, Weight: 1},
+	}).Error)
+
+	user := model.User{Username: "lock-test-user"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	tokens := []model.Token{
+		{Name: "Admin locked on A", Key: "k-admin-locked", UserId: user.Id, RouteLocked: true, LockedRouteSlotId: &slotA.Id, LockedRouteLineId: &lines[0].Id},
+		{Name: "Auto locked token", Key: "k-auto-locked", UserId: user.Id},
+		{Name: "Pre-existing stale override", Key: "k-stale-override", UserId: user.Id, RouteLocked: true, LockedRouteSlotId: &slotA.Id, LockedRouteLineId: &lines[0].Id},
+	}
+	require.NoError(t, model.DB.Create(&tokens).Error)
+
+	// Rule 1: auto-switch on Slot B (B1 -> B2), threshold 1.
+	ruleSlotBConfig := model.RouteSwitchRuleConfig{
+		Name: "Slot B auto", SourceLineId: lines[3].Id,
+		RequestType: model.RouteSwitchAll, WindowSeconds: 60, Threshold: 1,
+		RouteSlotId: slotB.Id, TargetLineId: lines[4].Id,
+		Mode: model.RouteSwitchAuto, RestoreMinutes: 0, Enabled: true,
+	}
+	require.NoError(t, service.ValidateRouteSwitchRule(ctx, &ruleSlotBConfig))
+	ruleSlotBId, err := model.SaveRouteSwitchRule(ctx, 0, ruleSlotBConfig)
+	require.NoError(t, err)
+
+	// Rule 2: observe-only on Slot A (A1 -> A2), threshold 1.
+	ruleObserveAConfig := model.RouteSwitchRuleConfig{
+		Name: "Slot A observe", SourceLineId: lines[0].Id,
+		RequestType: model.RouteSwitchAll, WindowSeconds: 60, Threshold: 1,
+		RouteSlotId: slotA.Id, TargetLineId: lines[1].Id,
+		Mode: model.RouteSwitchObserve, RestoreMinutes: 15, Enabled: true,
+	}
+	require.NoError(t, service.ValidateRouteSwitchRule(ctx, &ruleObserveAConfig))
+	ruleObserveAId, err := model.SaveRouteSwitchRule(ctx, 0, ruleObserveAConfig)
+	require.NoError(t, err)
+
+	// Rule 3: auto-switch with LockOnSwitch on Slot A (A1 -> A2), threshold 1.
+	ruleAutoLockA1Config := model.RouteSwitchRuleConfig{
+		Name: "Slot A auto lock A1->A2", SourceLineId: lines[0].Id,
+		RequestType: model.RouteSwitchAll, WindowSeconds: 60, Threshold: 1,
+		RouteSlotId: slotA.Id, TargetLineId: lines[1].Id,
+		Mode: model.RouteSwitchAuto, RestoreMinutes: 0, LockOnSwitch: true, Enabled: true,
+	}
+	require.NoError(t, service.ValidateRouteSwitchRule(ctx, &ruleAutoLockA1Config))
+	ruleAutoLockA1Id, err := model.SaveRouteSwitchRule(ctx, 0, ruleAutoLockA1Config)
+	require.NoError(t, err)
+
+	// Rule 4: secondary auto-switch on Slot A (A2 -> A3), threshold 1.
+	ruleAutoA2ToA3Config := model.RouteSwitchRuleConfig{
+		Name: "Slot A auto A2->A3", SourceLineId: lines[1].Id,
+		RequestType: model.RouteSwitchAll, WindowSeconds: 60, Threshold: 1,
+		RouteSlotId: slotA.Id, TargetLineId: lines[2].Id,
+		Mode: model.RouteSwitchAuto, RestoreMinutes: 0, Enabled: true,
+	}
+	require.NoError(t, service.ValidateRouteSwitchRule(ctx, &ruleAutoA2ToA3Config))
+	ruleAutoA2ToA3Id, err := model.SaveRouteSwitchRule(ctx, 0, ruleAutoA2ToA3Config)
+	require.NoError(t, err)
+	service.InvalidateRouteSwitchRules()
+
+	path := "/v1/chat/completions"
+	relayContext := func(tokenId int) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+		common.SetContextKey(c, constant.ContextKeyTokenId, tokenId)
+		return c
+	}
+	requireLine := func(tokenId int, modelName string, expectedLineId int) {
+		t.Helper()
+		_, selection, matched, err := service.GetRouteLineSatisfiedChannel(&service.RetryParam{
+			Ctx: relayContext(tokenId), ModelName: modelName, RequestPath: path,
+		})
+		require.NoError(t, err)
+		require.True(t, matched)
+		require.NotNil(t, selection)
+		assert.Equal(t, expectedLineId, selection.Line.Id)
+	}
+
+	// 1. Admin-locked token (locked on Slot A) must NOT switch even on Slot B,
+	// and must keep a skipped(locked) record.
+	require.NoError(t, service.TrackRouteSwitchAttempt(ctx, service.RouteSwitchAttempt{
+		TokenId: tokens[0].Id, ChannelId: channels[3].Id, ChannelName: channels[3].Name,
+		RouteSlotId: slotB.Id, RouteLineId: lines[3].Id, RouteLine: lines[3].Name,
+		RequestId: "admin-locked-slot-b", ModelName: "gpt-b", RequestPath: path,
+	}))
+	requireLine(tokens[0].Id, "gpt-b", lines[3].Id)
+	var rec model.RouteSwitchRecord
+	require.NoError(t, model.DB.Where("rule_id = ? AND token_id = ?", ruleSlotBId, tokens[0].Id).Take(&rec).Error)
+	assert.Equal(t, model.RouteSwitchSkipped, rec.Status)
+	assert.Equal(t, "locked", rec.Reason)
+
+	// 2. Admin-locked token hitting an observe-only rule must record skipped(locked),
+	// not observed.
+	require.NoError(t, service.TrackRouteSwitchAttempt(ctx, service.RouteSwitchAttempt{
+		TokenId: tokens[0].Id, ChannelId: channels[0].Id, ChannelName: channels[0].Name,
+		RouteSlotId: slotA.Id, RouteLineId: lines[0].Id, RouteLine: lines[0].Name,
+		RequestId: "admin-locked-observe-a", ModelName: "gpt-a", RequestPath: path,
+	}))
+	rec = model.RouteSwitchRecord{}
+	require.NoError(t, model.DB.Where("rule_id = ? AND token_id = ?", ruleObserveAId, tokens[0].Id).Take(&rec).Error)
+	assert.Equal(t, model.RouteSwitchSkipped, rec.Status)
+	assert.Equal(t, "locked", rec.Reason)
+
+	// 3. Auto-locked token (Rule 3 locks tokens[1] on Slot A -> A2) must NOT be
+	// switched again by Rule 4 (A2 -> A3) and must preserve a skipped(locked) record.
+	require.NoError(t, service.TrackRouteSwitchAttempt(ctx, service.RouteSwitchAttempt{
+		TokenId: tokens[1].Id, ChannelId: channels[0].Id, ChannelName: channels[0].Name,
+		RouteSlotId: slotA.Id, RouteLineId: lines[0].Id, RouteLine: lines[0].Name,
+		RequestId: "auto-lock-trigger", ModelName: "gpt-a", RequestPath: path,
+	}))
+	requireLine(tokens[1].Id, "gpt-a", lines[1].Id)
+	rec = model.RouteSwitchRecord{}
+	require.NoError(t, model.DB.Where("rule_id = ? AND token_id = ?", ruleAutoLockA1Id, tokens[1].Id).Take(&rec).Error)
+	assert.Equal(t, model.RouteSwitchActive, rec.Status)
+
+	require.NoError(t, service.TrackRouteSwitchAttempt(ctx, service.RouteSwitchAttempt{
+		TokenId: tokens[1].Id, ChannelId: channels[1].Id, ChannelName: channels[1].Name,
+		RouteSlotId: slotA.Id, RouteLineId: lines[1].Id, RouteLine: lines[1].Name,
+		RequestId: "auto-lock-blocked-second-rule", ModelName: "gpt-a", RequestPath: path,
+	}))
+	requireLine(tokens[1].Id, "gpt-a", lines[1].Id)
+	rec = model.RouteSwitchRecord{}
+	require.NoError(t, model.DB.Where("rule_id = ? AND token_id = ?", ruleAutoA2ToA3Id, tokens[1].Id).Take(&rec).Error)
+	assert.Equal(t, model.RouteSwitchSkipped, rec.Status)
+	assert.Equal(t, "locked", rec.Reason)
+
+	// Also auto-switch tokens[1] on Slot B so it has active overrides on both slots.
+	require.NoError(t, service.TrackRouteSwitchAttempt(ctx, service.RouteSwitchAttempt{
+		TokenId: tokens[1].Id, ChannelId: channels[3].Id, ChannelName: channels[3].Name,
+		RouteSlotId: slotB.Id, RouteLineId: lines[3].Id, RouteLine: lines[3].Name,
+		RequestId: "auto-switch-slot-b", ModelName: "gpt-b", RequestPath: path,
+	}))
+	requireLine(tokens[1].Id, "gpt-b", lines[4].Id)
+
+	// 4. Admin manually locking tokens[1] on Slot A clears all active auto-switch
+	// overrides/records across slots and unlocking later must NOT resurrect them.
+	updated, err := model.BatchSetTokenRouteLock(user.Id, []int{tokens[1].Id}, slotA.Id, lines[0].Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, 1, updated)
+	now := common.GetTimestamp()
+	overrideA, err := model.GetActiveRouteSwitchOverride(ctx, tokens[1].Id, slotA.Id, now)
+	require.NoError(t, err)
+	assert.Nil(t, overrideA)
+	overrideB, err := model.GetActiveRouteSwitchOverride(ctx, tokens[1].Id, slotB.Id, now)
+	require.NoError(t, err)
+	assert.Nil(t, overrideB)
+	locks, err := model.ListActiveRouteSwitchLocks([]int{tokens[1].Id})
+	require.NoError(t, err)
+	assert.Empty(t, locks)
+	activeRecords, totalActive, err := model.ListRouteSwitchRecords(ctx, model.RouteSwitchActive, 0, 20, now)
+	require.NoError(t, err)
+	assert.Empty(t, activeRecords)
+	assert.Zero(t, totalActive)
+	requireLine(tokens[1].Id, "gpt-a", lines[0].Id)
+	requireLine(tokens[1].Id, "gpt-b", lines[3].Id)
+
+	updated, err = model.BatchSetTokenRouteLock(user.Id, []int{tokens[1].Id}, slotA.Id, 0, false)
+	require.NoError(t, err)
+	assert.Equal(t, 1, updated)
+	requireLine(tokens[1].Id, "gpt-a", lines[0].Id)
+	requireLine(tokens[1].Id, "gpt-b", lines[3].Id)
+
+	// 5. Even if a pre-existing stale override existed on Slot B for an already
+	// admin-locked token (locked on Slot A), it must stay ignored while locked
+	// and be cleaned up when unlocked.
+	require.NoError(t, model.DB.Create(&model.RouteSwitchOverride{
+		TokenId: tokens[2].Id, RouteSlotId: slotB.Id, TargetLineId: lines[4].Id,
+		ExpiresAt: -1, LockOnSwitch: true,
+	}).Error)
+	overrideStale, err := model.GetActiveRouteSwitchOverride(ctx, tokens[2].Id, slotB.Id, now)
+	require.NoError(t, err)
+	assert.Nil(t, overrideStale)
+	staleLocks, err := model.ListActiveRouteSwitchLocks([]int{tokens[2].Id})
+	require.NoError(t, err)
+	assert.Empty(t, staleLocks)
+	requireLine(tokens[2].Id, "gpt-b", lines[3].Id)
+
+	updated, err = model.BatchSetTokenRouteLock(user.Id, []int{tokens[2].Id}, slotA.Id, 0, false)
+	require.NoError(t, err)
+	assert.Equal(t, 1, updated)
+	requireLine(tokens[2].Id, "gpt-b", lines[3].Id)
+}

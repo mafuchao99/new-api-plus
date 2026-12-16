@@ -266,8 +266,8 @@ func GetActiveRouteSwitchOverride(ctx context.Context, tokenId, slotId int, now 
 	var override RouteSwitchOverride
 	result := DB.WithContext(ctx).Model(&RouteSwitchOverride{}).Select("route_switch_overrides.*").
 		Joins("JOIN tokens ON tokens.id = route_switch_overrides.token_id").
-		Where("route_switch_overrides.token_id = ? AND route_switch_overrides.route_slot_id = ? AND (expires_at = ? OR expires_at > ?)", tokenId, slotId, routeSwitchPermanentExpiry, now).
-		Where("(COALESCE(tokens.route_locked, ?) = ? OR tokens.locked_route_slot_id IS NULL OR tokens.locked_route_slot_id <> route_switch_overrides.route_slot_id)", false, false).
+		Where("route_switch_overrides.token_id = ? AND route_switch_overrides.route_slot_id = ? AND (route_switch_overrides.expires_at = ? OR route_switch_overrides.expires_at > ?)", tokenId, slotId, routeSwitchPermanentExpiry, now).
+		Where("COALESCE(tokens.route_locked, ?) = ?", false, false).
 		Limit(1).Find(&override)
 	if result.Error != nil || result.RowsAffected == 0 {
 		return nil, result.Error
@@ -276,9 +276,16 @@ func GetActiveRouteSwitchOverride(ctx context.Context, tokenId, slotId int, now 
 }
 
 func activeRouteSwitchLocks(db *gorm.DB, tokenIds []int) ([]RouteSwitchOverride, error) {
+	if len(tokenIds) == 0 {
+		return nil, nil
+	}
 	var locks []RouteSwitchOverride
-	err := db.Where("token_id IN ? AND lock_on_switch = ? AND (expires_at = ? OR expires_at > ?)",
-		tokenIds, true, routeSwitchPermanentExpiry, common.GetTimestamp()).Find(&locks).Error
+	err := db.Model(&RouteSwitchOverride{}).Select("route_switch_overrides.*").
+		Joins("JOIN tokens ON tokens.id = route_switch_overrides.token_id").
+		Where("route_switch_overrides.token_id IN ? AND route_switch_overrides.lock_on_switch = ? AND (route_switch_overrides.expires_at = ? OR route_switch_overrides.expires_at > ?)",
+			tokenIds, true, routeSwitchPermanentExpiry, common.GetTimestamp()).
+		Where("COALESCE(tokens.route_locked, ?) = ?", false, false).
+		Find(&locks).Error
 	return locks, err
 }
 
@@ -326,10 +333,28 @@ func RecordRouteSwitchHit(ctx context.Context, rule RouteSwitchRule, record Rout
 		if fromLineId == 0 && slot.DefaultRouteLineId != nil {
 			fromLineId = *slot.DefaultRouteLineId
 		}
-		locked := token.RouteLocked && token.LockedRouteSlotId != nil && *token.LockedRouteSlotId == rule.RouteSlotId
-		if locked && token.LockedRouteLineId != nil {
+		adminLocked := token.RouteLocked
+		if adminLocked && token.LockedRouteSlotId != nil && *token.LockedRouteSlotId == rule.RouteSlotId && token.LockedRouteLineId != nil {
 			fromLineId = *token.LockedRouteLineId
 		}
+		autoLocked := false
+		if !adminLocked {
+			var activeLock RouteSwitchOverride
+			err = lockForUpdate(tx).Select("id", "target_line_id").
+				Where("token_id = ? AND route_slot_id = ? AND lock_on_switch = ? AND (expires_at = ? OR expires_at > ?)",
+					token.Id, rule.RouteSlotId, true, routeSwitchPermanentExpiry, now).
+				Take(&activeLock).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			if err == nil {
+				autoLocked = true
+				if activeLock.TargetLineId > 0 {
+					fromLineId = activeLock.TargetLineId
+				}
+			}
+		}
+		locked := adminLocked || autoLocked
 		if record.FromLineName == "" && fromLineId > 0 {
 			var line RouteLine
 			err := tx.Select("name").Take(&line, "id = ?", fromLineId).Error
@@ -338,13 +363,11 @@ func RecordRouteSwitchHit(ctx context.Context, rule RouteSwitchRule, record Rout
 			}
 			record.FromLineName = line.Name
 		}
-		if record.Status == RouteSwitchActive {
-			switch {
-			case locked:
-				record.Status, record.Reason = RouteSwitchSkipped, "locked"
-			case fromLineId == rule.TargetLineId:
-				record.Status, record.Reason = RouteSwitchSkipped, "already_target"
-			}
+		switch {
+		case locked:
+			record.Status, record.Reason = RouteSwitchSkipped, "locked"
+		case record.Status == RouteSwitchActive && fromLineId == rule.TargetLineId:
+			record.Status, record.Reason = RouteSwitchSkipped, "already_target"
 		}
 		if record.Status != RouteSwitchActive {
 			return tx.Create(&record).Error

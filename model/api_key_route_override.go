@@ -269,8 +269,12 @@ func BatchSetTokenRouteLock(userId int, tokenIds []int, routeSlotId int, routeLi
 			}
 		}
 		targetIds := make([]int, 0, len(targets))
+		clearAutoSwitchIds := make([]int, 0, len(targets))
 		for _, target := range targets {
 			targetIds = append(targetIds, target.Id)
+			if locked || target.RouteLocked {
+				clearAutoSwitchIds = append(clearAutoSwitchIds, target.Id)
+			}
 		}
 		updates := map[string]any{
 			"route_locked":         locked,
@@ -283,6 +287,19 @@ func BatchSetTokenRouteLock(userId int, tokenIds []int, routeSlotId int, routeLi
 		}
 		if err := tx.Model(&Token{}).Where("id IN ?", targetIds).Updates(updates).Error; err != nil {
 			return err
+		}
+		if len(clearAutoSwitchIds) > 0 {
+			now := common.GetTimestamp()
+			if err := tx.Model(&RouteSwitchOverride{}).
+				Where("token_id IN ? AND (expires_at = ? OR expires_at > ?)", clearAutoSwitchIds, routeSwitchPermanentExpiry, now).
+				Update("expires_at", 0).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&RouteSwitchRecord{}).
+				Where("token_id IN ? AND status = ? AND (expires_at = 0 OR expires_at > ?)", clearAutoSwitchIds, RouteSwitchActive, now).
+				Updates(map[string]any{"status": RouteSwitchManualRestored, "restored_at": now}).Error; err != nil {
+				return err
+			}
 		}
 		if !locked {
 			return nil
