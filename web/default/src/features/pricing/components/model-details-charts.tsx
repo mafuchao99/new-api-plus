@@ -93,11 +93,13 @@ function stripUptimePointSuffix(value: string): string {
 
 export function LatencyTrendChart(props: {
   series: LatencyTimePoint[]
+  showLegend?: boolean
   className?: string
 }) {
   const { t } = useTranslation()
   const { resolvedTheme, themeReady } = useChartTheme()
   const { textColor, gridColor } = getChartThemeTokens(resolvedTheme)
+  const showLegend = Boolean(props.showLegend)
 
   const spec = useMemo(() => {
     if (props.series.length === 0) return null
@@ -120,13 +122,22 @@ export function LatencyTrendChart(props: {
       line: {
         style: { lineWidth: 2 },
       },
-      legends: { visible: false },
+      legends: showLegend
+        ? {
+            visible: true,
+            orient: 'top' as const,
+            position: 'start' as const,
+            item: { label: { style: { fill: textColor, fontSize: 11 } } },
+          }
+        : { visible: false },
       tooltip: {
         mark: {
           title: { value: (d: { time: string }) => d.time },
           content: [
             {
-              key: t('Average TTFT'),
+              key: showLegend
+                ? (d: { group: string }) => d.group
+                : t('Average TTFT'),
               value: (d: { ttft: number }) => `${Math.round(d.ttft)} ms`,
             },
           ],
@@ -153,7 +164,7 @@ export function LatencyTrendChart(props: {
         },
       ],
     }
-  }, [gridColor, props.series, t, textColor])
+  }, [gridColor, props.series, showLegend, t, textColor])
 
   if (props.series.length === 0) {
     return (
@@ -189,29 +200,37 @@ export function LatencyTrendChart(props: {
 // Uptime trend chart (24h, point-line chart)
 // ---------------------------------------------------------------------------
 
+export type GroupedUptimePoint = UptimeDayPoint & {
+  group?: string
+}
+
 export function UptimeTrendChart(props: {
-  series: UptimeDayPoint[]
+  series: GroupedUptimePoint[]
+  showLegend?: boolean
   className?: string
 }) {
   const { t } = useTranslation()
   const { resolvedTheme, themeReady } = useChartTheme()
   const { textColor, gridColor } = getChartThemeTokens(resolvedTheme)
+  const showLegend = Boolean(props.showLegend)
 
   const spec = useMemo(() => {
     if (props.series.length === 0) return null
 
     const rawData = props.series.map((point) => ({
       date: formatDayLabel(point.date),
+      group: point.group ?? 'uptime',
       uptime: toUptimeChartValue(point.uptime_pct),
       incidents: point.incidents,
       outage: point.outage_minutes,
     }))
+    const uniqueDates = new Set(rawData.map((point) => point.date))
     const data =
-      rawData.length === 1
-        ? [
-            { ...rawData[0], date: `${rawData[0].date}__start` },
-            { ...rawData[0], date: `${rawData[0].date}__end` },
-          ]
+      uniqueDates.size === 1
+        ? rawData.flatMap((row) => [
+            { ...row, date: `${row.date}__start` },
+            { ...row, date: `${row.date}__end` },
+          ])
         : rawData
     const axisMin = getUptimeAxisMin(rawData.map((point) => point.uptime))
 
@@ -220,38 +239,64 @@ export function UptimeTrendChart(props: {
       data: [{ id: 'uptime', values: data }],
       xField: 'date',
       yField: 'uptime',
+      ...(showLegend ? { seriesField: 'group' } : {}),
       smooth: true,
       line: {
-        style: { stroke: '#10b981', lineWidth: 2 },
+        style: showLegend
+          ? { lineWidth: 2 }
+          : { stroke: '#10b981', lineWidth: 2 },
       },
       point: {
         visible: true,
-        style: {
-          size: 5,
-          stroke: '#ffffff',
-          lineWidth: 1.5,
-          fill: (datum: { uptime: number }) => getSuccessRateColor(datum.uptime),
-        },
+        style: showLegend
+          ? {
+              size: 5,
+              stroke: '#ffffff',
+              lineWidth: 1.5,
+            }
+          : {
+              size: 5,
+              stroke: '#ffffff',
+              lineWidth: 1.5,
+              fill: (datum: { uptime: number }) =>
+                getSuccessRateColor(datum.uptime),
+            },
       },
+      legends: showLegend
+        ? {
+            visible: true,
+            orient: 'top' as const,
+            position: 'start' as const,
+            item: { label: { style: { fill: textColor, fontSize: 11 } } },
+          }
+        : { visible: false },
       tooltip: {
         mark: {
           title: {
             value: (d: { date: string }) => stripUptimePointSuffix(d.date),
           },
-          content: [
-            {
-              key: t('Uptime'),
-              value: (d: { uptime: number }) => `${d.uptime.toFixed(2)}%`,
-            },
-            {
-              key: t('Incidents'),
-              value: (d: { incidents: number }) => `${d.incidents}`,
-            },
-            {
-              key: t('Outage'),
-              value: (d: { outage: number }) => `${d.outage} ${t('minutes')}`,
-            },
-          ],
+          content: showLegend
+            ? [
+                {
+                  key: (d: { group: string }) => d.group,
+                  value: (d: { uptime: number }) => `${d.uptime.toFixed(2)}%`,
+                },
+              ]
+            : [
+                {
+                  key: t('Uptime'),
+                  value: (d: { uptime: number }) => `${d.uptime.toFixed(2)}%`,
+                },
+                {
+                  key: t('Incidents'),
+                  value: (d: { incidents: number }) => `${d.incidents}`,
+                },
+                {
+                  key: t('Outage'),
+                  value: (d: { outage: number }) =>
+                    `${d.outage} ${t('minutes')}`,
+                },
+              ],
         },
       },
       axes: [
@@ -280,7 +325,7 @@ export function UptimeTrendChart(props: {
         },
       ],
     }
-  }, [gridColor, props.series, t, textColor])
+  }, [gridColor, props.series, showLegend, t, textColor])
 
   if (props.series.length === 0) {
     return (

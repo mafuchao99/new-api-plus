@@ -17,7 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
-import type { PerformanceMetricsData, PerfSummaryAllData } from './types'
+import type {
+  ModelRoutePerfData,
+  PerformanceMetricsData,
+  PerfSummaryAllData,
+  RoutePerfSummaryData,
+} from './types'
 
 export async function getPerfMetricsSummary(
   hours = 24
@@ -33,6 +38,31 @@ export async function getPerfMetrics(
   hours = 24
 ): Promise<PerformanceMetricsData> {
   const res = await api.get<PerformanceMetricsData>('/api/perf-metrics', {
+    params: {
+      model: modelName,
+      hours,
+    },
+  })
+  return res.data
+}
+
+export async function getRoutePerfMetricsSummary(
+  hours = 24
+): Promise<RoutePerfSummaryData> {
+  const res = await api.get<RoutePerfSummaryData>(
+    '/api/perf-metrics/routes/summary',
+    {
+      params: { hours },
+    }
+  )
+  return res.data
+}
+
+export async function getModelRoutePerfMetrics(
+  modelName: string,
+  hours = 24
+): Promise<ModelRoutePerfData> {
+  const res = await api.get<ModelRoutePerfData>('/api/perf-metrics/routes', {
     params: {
       model: modelName,
       hours,

@@ -14,7 +14,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 )
 
-var hotBuckets sync.Map
+var (
+	hotBuckets      sync.Map
+	hotRouteBuckets sync.Map
+)
 
 // seriesSchema is a stable client cache/schema marker. Do not change it when
 // hiding fields or making response-only privacy hardening changes.
@@ -42,9 +45,14 @@ func RecordRelaySample(info *relaycommon.RelayInfo, success bool, outputTokens i
 	if generationMs <= 0 {
 		generationMs = latencyMs
 	}
+	routeLineId := info.RouteLineId
+	if routeLineId <= 0 && info.PriceData.RouteLineId > 0 {
+		routeLineId = info.PriceData.RouteLineId
+	}
 	Record(Sample{
 		Model:        info.OriginModelName,
 		Group:        info.UsingGroup,
+		RouteLineId:  routeLineId,
 		LatencyMs:    latencyMs,
 		TtftMs:       ttftMs,
 		HasTtft:      hasTtft,
@@ -66,14 +74,23 @@ func Record(sample Sample) {
 		sample.LatencyMs = 0
 	}
 
+	nowBucketTs := bucketStart(time.Now().Unix())
 	key := bucketKey{
 		model:    sample.Model,
 		group:    sample.Group,
-		bucketTs: bucketStart(time.Now().Unix()),
+		bucketTs: nowBucketTs,
 	}
 	actual, _ := hotBuckets.LoadOrStore(key, &atomicBucket{})
 	actual.(*atomicBucket).add(sample)
 	recordRedis(key, sample)
+
+	routeKey := routeBucketKey{
+		routeLineId: max(sample.RouteLineId, 0),
+		model:       sample.Model,
+		bucketTs:    nowBucketTs,
+	}
+	routeActual, _ := hotRouteBuckets.LoadOrStore(routeKey, &atomicBucket{})
+	routeActual.(*atomicBucket).add(sample)
 }
 
 func Query(params QueryParams) (QueryResult, error) {

@@ -16,7 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Sparkles } from 'lucide-react'
+import { useMemo } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { HeartPulse, Sparkles } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -31,11 +33,19 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { getModelRoutePerfMetrics } from '@/features/performance-metrics/api'
+import { getSuccessRateDotClass } from '@/features/performance-metrics/lib/format'
+import type { RouteModelPerfLine } from '@/features/performance-metrics/types'
 import { getLobeIcon } from '@/lib/lobe-icon'
+import { cn } from '@/lib/utils'
 
 import type { RoutePricingModel } from '../types'
 import { CopyableModelName } from './copyable-model-name'
+import { RouteDetailsPerformance } from './route-details-performance'
 import { OfficialPricePanel, RouteLineRow } from './route-price-display'
+
+const PERFORMANCE_WINDOW_HOURS = 24
 
 export function RoutePricingDetailsDrawer(props: {
   model: RoutePricingModel
@@ -46,6 +56,65 @@ export function RoutePricingDetailsDrawer(props: {
   const hasAnyDiscount = props.model.lines.some((line) =>
     Boolean(line.is_user_discounted)
   )
+
+  const perfQuery = useQuery({
+    queryKey: [
+      'model-route-perf-metrics',
+      props.model.id,
+      PERFORMANCE_WINDOW_HOURS,
+    ],
+    queryFn: () =>
+      getModelRoutePerfMetrics(props.model.id, PERFORMANCE_WINDOW_HOURS),
+    enabled: props.open && Boolean(props.model.id),
+    staleTime: 60 * 1000,
+    retry: false,
+  })
+
+  const routePerfs = useMemo<RouteModelPerfLine[]>(() => {
+    const apiRoutes = perfQuery.data?.data?.routes ?? []
+    const apiById = new Map<string, RouteModelPerfLine>()
+    for (const item of apiRoutes) {
+      apiById.set(item.route_line_id, item)
+    }
+    return props.model.lines.map((line) => {
+      const matched = apiById.get(line.id)
+      if (matched) return matched
+      return {
+        route_line_id: line.id,
+        route_line_name: line.name,
+        is_default: line.is_default,
+        has_data: false,
+        avg_ttft_ms: 0,
+        avg_latency_ms: 0,
+        success_rate: 0,
+        avg_tps: 0,
+        series: [],
+      }
+    })
+  }, [perfQuery.data, props.model.lines])
+
+  const perfByLineId = useMemo(() => {
+    const map = new Map<string, RouteModelPerfLine>()
+    for (const item of routePerfs) {
+      map.set(item.route_line_id, item)
+    }
+    return map
+  }, [routePerfs])
+
+  const activeRoutePerfs = useMemo(
+    () => routePerfs.filter((item) => item.has_data),
+    [routePerfs]
+  )
+
+  const hasAnyPerfData = activeRoutePerfs.length > 0
+
+  const overallSuccessRate = useMemo(() => {
+    if (activeRoutePerfs.length === 0) return Number.NaN
+    return (
+      activeRoutePerfs.reduce((sum, item) => sum + item.success_rate, 0) /
+      activeRoutePerfs.length
+    )
+  }, [activeRoutePerfs])
 
   return (
     <Sheet open={props.open} onOpenChange={props.onOpenChange}>
@@ -98,30 +167,74 @@ export function RoutePricingDetailsDrawer(props: {
         </SheetHeader>
 
         <div className='flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5'>
-          <div className='flex flex-col gap-5'>
-            <section>
-              <OfficialPricePanel
-                items={props.model.official_price_items}
-                billingExpr={props.model.billing_expr}
-              />
-            </section>
+          <Tabs
+            key={props.model.id}
+            defaultValue='routes'
+            className='flex flex-col gap-4'
+          >
+            <div className='border-b pb-1'>
+              <TabsList variant='line'>
+                <TabsTrigger value='routes'>
+                  {t('Pricing & routes')}
+                </TabsTrigger>
+                <TabsTrigger value='performance' className='gap-1.5'>
+                  <HeartPulse className='size-3.5' aria-hidden='true' />
+                  <span>{t('Performance (24h)')}</span>
+                  {Number.isFinite(overallSuccessRate) && (
+                    <span
+                      className={cn(
+                        'size-1.5 rounded-full',
+                        getSuccessRateDotClass(overallSuccessRate)
+                      )}
+                      aria-hidden='true'
+                    />
+                  )}
+                </TabsTrigger>
+              </TabsList>
+            </div>
 
-            <section>
-              <div className='mb-2.5 flex items-center justify-between gap-2'>
-                <h3 className='text-muted-foreground text-xs font-semibold tracking-wider uppercase'>
-                  {t('Available routes')}
-                </h3>
-                <span className='text-muted-foreground text-xs tabular-nums'>
-                  {t('{{count}} routes', { count: props.model.lines.length })}
-                </span>
+            <TabsContent value='routes' className='outline-none'>
+              <div className='flex flex-col gap-5'>
+                <section>
+                  <OfficialPricePanel
+                    items={props.model.official_price_items}
+                    billingExpr={props.model.billing_expr}
+                  />
+                </section>
+
+                <section>
+                  <div className='mb-2.5 flex items-center justify-between gap-2'>
+                    <h3 className='text-muted-foreground text-xs font-semibold tracking-wider uppercase'>
+                      {t('Available routes')}
+                    </h3>
+                    <span className='text-muted-foreground text-xs tabular-nums'>
+                      {t('{{count}} routes', {
+                        count: props.model.lines.length,
+                      })}
+                    </span>
+                  </div>
+                  <div className='border-border/80 bg-card overflow-hidden rounded-xl border'>
+                    {props.model.lines.map((line) => (
+                      <RouteLineRow
+                        key={line.id}
+                        line={line}
+                        perf={
+                          hasAnyPerfData ? perfByLineId.get(line.id) : undefined
+                        }
+                      />
+                    ))}
+                  </div>
+                </section>
               </div>
-              <div className='border-border/80 bg-card overflow-hidden rounded-xl border'>
-                {props.model.lines.map((line) => (
-                  <RouteLineRow key={line.id} line={line} />
-                ))}
-              </div>
-            </section>
-          </div>
+            </TabsContent>
+
+            <TabsContent value='performance' className='outline-none'>
+              <RouteDetailsPerformance
+                lines={routePerfs}
+                loading={perfQuery.isLoading}
+              />
+            </TabsContent>
+          </Tabs>
         </div>
       </SheetContent>
     </Sheet>

@@ -59,11 +59,52 @@ func flushCompletedBuckets() {
 		deleteOldEmptyBucket(k, key)
 		return true
 	})
+
+	hotRouteBuckets.Range(func(key, value any) bool {
+		k := key.(routeBucketKey)
+		if k.bucketTs >= currentBucket {
+			return true
+		}
+
+		bucket := value.(*atomicBucket)
+		drained := bucket.drain()
+		if drained.requestCount == 0 {
+			deleteOldEmptyRouteBucket(k, key)
+			return true
+		}
+
+		err := model.UpsertRoutePerfMetric(&model.RoutePerfMetric{
+			RouteLineId:    k.routeLineId,
+			ModelName:      k.model,
+			BucketTs:       k.bucketTs,
+			RequestCount:   drained.requestCount,
+			SuccessCount:   drained.successCount,
+			TotalLatencyMs: drained.totalLatencyMs,
+			TtftSumMs:      drained.ttftSumMs,
+			TtftCount:      drained.ttftCount,
+			OutputTokens:   drained.outputTokens,
+			GenerationMs:   drained.generationMs,
+		})
+		if err != nil {
+			bucket.addCounters(drained)
+			common.SysError(fmt.Sprintf("failed to flush route perf metric bucket route=%d model=%s bucket=%d: %s", k.routeLineId, k.model, k.bucketTs, err.Error()))
+			return true
+		}
+
+		deleteOldEmptyRouteBucket(k, key)
+		return true
+	})
 }
 
 func deleteOldEmptyBucket(k bucketKey, rawKey any) {
 	if k.bucketTs < bucketStart(time.Now().Add(-24*time.Hour).Unix()) {
 		hotBuckets.Delete(rawKey)
+	}
+}
+
+func deleteOldEmptyRouteBucket(k routeBucketKey, rawKey any) {
+	if k.bucketTs < bucketStart(time.Now().Add(-24*time.Hour).Unix()) {
+		hotRouteBuckets.Delete(rawKey)
 	}
 }
 
@@ -74,6 +115,9 @@ func cleanupExpiredMetrics(retentionDays int) {
 	cutoff := time.Now().Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
 	if err := model.DeletePerfMetricsBefore(cutoff); err != nil {
 		common.SysError("failed to cleanup expired perf metrics: " + err.Error())
+	}
+	if err := model.DeleteRoutePerfMetricsBefore(cutoff); err != nil {
+		common.SysError("failed to cleanup expired route perf metrics: " + err.Error())
 	}
 }
 

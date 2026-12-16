@@ -110,6 +110,23 @@ func ListRouteLines() ([]RouteLine, error) {
 	return lines, err
 }
 
+func ListEnabledRouteLinesWithBindings() ([]RouteLine, error) {
+	lines := make([]RouteLine, 0)
+	err := DB.
+		Where("enabled = ?", true).
+		Preload("Slot").
+		Preload("Bindings", func(db *gorm.DB) *gorm.DB {
+			return db.Where("enabled = ?", true)
+		}).
+		Preload("Bindings.Channel", func(db *gorm.DB) *gorm.DB {
+			return db.Select("id", "models", "status")
+		}).
+		Order("sort ASC").
+		Order("id ASC").
+		Find(&lines).Error
+	return lines, err
+}
+
 func ListRouteSlots() ([]RouteSlot, error) {
 	slots := make([]RouteSlot, 0)
 	err := DB.Order("sort ASC").Order("id ASC").Find(&slots).Error

@@ -20,6 +20,15 @@ import { ArrowRight, Sparkles, Star } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
+import { MiniUptimeBars } from '@/features/performance-metrics/components/mini-uptime-bars'
+import {
+  formatLatency,
+  formatThroughput,
+  formatUptimePct,
+  getSuccessRateDotClass,
+  getSuccessRateTextClass,
+} from '@/features/performance-metrics/lib/format'
+import type { RouteModelPerfLine } from '@/features/performance-metrics/types'
 import { DynamicPricingBreakdown } from '@/features/pricing/components/dynamic-pricing-breakdown'
 import { cn } from '@/lib/utils'
 
@@ -113,9 +122,13 @@ function getBillingModeLabelKey(mode: RoutePricingLine['billing_mode']) {
   return 'Ratio'
 }
 
-export function RouteLineRow(props: { line: RoutePricingLine }) {
+export function RouteLineRow(props: {
+  line: RoutePricingLine
+  perf?: RouteModelPerfLine
+}) {
   const { t } = useTranslation()
   const line = props.line
+  const perf = props.perf
   const isDiscounted = Boolean(line.is_user_discounted)
   const hasExpressionBreakdown = Boolean(line.billing_expr)
 
@@ -199,6 +212,63 @@ export function RouteLineRow(props: { line: RoutePricingLine }) {
           )}
         </div>
       </div>
+
+      {/* Inline 24h route health strip */}
+      {perf &&
+        (perf.has_data ? (
+          <div className='bg-muted/35 border-border/60 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-lg border px-3 py-2 text-xs'>
+            <div className='flex flex-wrap items-center gap-x-3 gap-y-1'>
+              <span className='inline-flex items-center gap-1.5'>
+                <span
+                  className={cn(
+                    'size-1.5 shrink-0 rounded-full',
+                    getSuccessRateDotClass(perf.success_rate)
+                  )}
+                  aria-hidden='true'
+                />
+                <span
+                  className={cn(
+                    'font-mono font-semibold tabular-nums',
+                    getSuccessRateTextClass(perf.success_rate)
+                  )}
+                >
+                  {formatUptimePct(perf.success_rate)}
+                </span>
+                <span className='text-muted-foreground text-[11px]'>
+                  {t('Availability')}
+                </span>
+              </span>
+              <span className='text-muted-foreground text-[11px]'>
+                {t('Average TTFT')}{' '}
+                <strong className='text-foreground font-mono font-semibold tabular-nums'>
+                  {formatLatency(perf.avg_ttft_ms)}
+                </strong>
+              </span>
+              <span className='text-muted-foreground text-[11px]'>
+                TPS{' '}
+                <strong className='text-foreground font-mono font-semibold tabular-nums'>
+                  {formatThroughput(perf.avg_tps)}
+                </strong>
+              </span>
+            </div>
+            <div className='inline-flex items-center gap-2'>
+              <span className='text-muted-foreground text-[10.5px]'>24h</span>
+              <MiniUptimeBars
+                rates={perf.series
+                  .slice(-16)
+                  .map((point) => point.success_rate)}
+              />
+            </div>
+          </div>
+        ) : (
+          <div className='bg-muted/20 border-border/50 text-muted-foreground flex items-center gap-1.5 rounded-lg border border-dashed px-3 py-1.5 text-[11px]'>
+            <span
+              className='bg-muted-foreground/45 size-1.5 shrink-0 rounded-full'
+              aria-hidden='true'
+            />
+            <span>{t('No calls in last 24h')}</span>
+          </div>
+        ))}
 
       {/* Bottom full-width price breakdown aligned with OfficialPricePanel */}
       <div className='bg-muted/30 border-border/50 rounded-xl border p-3'>

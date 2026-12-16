@@ -10,6 +10,7 @@ type Store interface {
 type Sample struct {
 	Model        string
 	Group        string
+	RouteLineId  int
 	LatencyMs    int64
 	TtftMs       int64
 	HasTtft      bool
@@ -60,10 +61,75 @@ type SummaryAllResult struct {
 	Models []ModelSummary `json:"models"`
 }
 
+type RouteCatalogEntry struct {
+	RouteLineId   int
+	RouteLineName string
+	IsDefault     bool
+	Models        []string
+}
+
+type RouteModelSummary struct {
+	RouteLineId        string    `json:"route_line_id"`
+	RouteLineName      string    `json:"route_line_name"`
+	ModelName          string    `json:"model_name"`
+	HasData            bool      `json:"has_data"`
+	RequestCount       int64     `json:"request_count"`
+	SuccessCount       int64     `json:"success_count"`
+	SuccessRate        float64   `json:"success_rate"`
+	AvgTtftMs          int64     `json:"avg_ttft_ms"`
+	AvgLatencyMs       int64     `json:"avg_latency_ms"`
+	AvgTps             float64   `json:"avg_tps"`
+	RecentSuccessRates []float64 `json:"recent_success_rates"`
+}
+
+type RouteSummary struct {
+	RouteLineId        string              `json:"route_line_id"`
+	RouteLineName      string              `json:"route_line_name"`
+	IsDefault          bool                `json:"is_default,omitempty"`
+	IsUnbound          bool                `json:"is_unbound,omitempty"`
+	HasData            bool                `json:"has_data"`
+	RequestCount       int64               `json:"request_count"`
+	SuccessCount       int64               `json:"success_count"`
+	SuccessRate        float64             `json:"success_rate"`
+	AvgTtftMs          int64               `json:"avg_ttft_ms"`
+	AvgLatencyMs       int64               `json:"avg_latency_ms"`
+	AvgTps             float64             `json:"avg_tps"`
+	RecentSuccessRates []float64           `json:"recent_success_rates"`
+	Models             []RouteModelSummary `json:"models"`
+}
+
+type RouteSummaryAllResult struct {
+	Routes []RouteSummary `json:"routes"`
+}
+
+type ModelRouteResult struct {
+	RouteLineId   string        `json:"route_line_id"`
+	RouteLineName string        `json:"route_line_name"`
+	IsDefault     bool          `json:"is_default,omitempty"`
+	HasData       bool          `json:"has_data"`
+	AvgTtftMs     int64         `json:"avg_ttft_ms"`
+	AvgLatencyMs  int64         `json:"avg_latency_ms"`
+	SuccessRate   float64       `json:"success_rate"`
+	AvgTps        float64       `json:"avg_tps"`
+	Series        []BucketPoint `json:"series"`
+}
+
+type ModelRouteQueryResult struct {
+	ModelName    string             `json:"model_name"`
+	SeriesSchema string             `json:"series_schema"`
+	Routes       []ModelRouteResult `json:"routes"`
+}
+
 type bucketKey struct {
 	model    string
 	group    string
 	bucketTs int64
+}
+
+type routeBucketKey struct {
+	routeLineId int
+	model       string
+	bucketTs    int64
 }
 
 type counters struct {

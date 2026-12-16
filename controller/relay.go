@@ -350,6 +350,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	if !routeLineMatched {
 		channel, selectGroup, err = service.CacheGetRandomSatisfiedChannel(retryParam)
 	}
+	info.RouteLineId = common.GetContextKeyInt(c, constant.ContextKeyRouteLineId)
 
 	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
 
