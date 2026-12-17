@@ -3254,7 +3254,7 @@ export function ChannelMutateDrawer({
                         />
 
                         {RESPONSES_WEBSOCKET_SUPPORTED_CHANNEL_TYPES.includes(
-                          selectedType
+                          currentType
                         ) && (
                           <FormField
                             control={form.control}
