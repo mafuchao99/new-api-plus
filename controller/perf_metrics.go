@@ -89,10 +89,10 @@ func GetRoutePerfMetricsSummary(c *gin.Context) {
 		return
 	}
 
-	pricings := model.GetPricing()
+	pricings, _, _, _ := getVisiblePricingForRequest(c)
 	enabledLines := make([]model.RouteLine, 0, len(lines))
 	for _, line := range lines {
-		if line.Slot != nil && !line.Slot.Enabled {
+		if !isPublicRouteLine(line) {
 			continue
 		}
 		enabledLines = append(enabledLines, line)
@@ -182,6 +182,27 @@ func GetModelRoutePerfMetrics(c *gin.Context) {
 	}
 
 	hours := parsePerfMetricsHours(c)
+
+	visiblePricings, _, _, _ := getVisiblePricingForRequest(c)
+	normalizedTarget := ratio_setting.FormatMatchingModelName(modelName)
+	modelVisible := false
+	for _, pricing := range visiblePricings {
+		name := strings.TrimSpace(pricing.ModelName)
+		if name == modelName || ratio_setting.FormatMatchingModelName(name) == normalizedTarget {
+			modelVisible = true
+			break
+		}
+	}
+	if !modelVisible {
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"data": perfmetrics.ModelRouteQueryResult{
+				ModelName: modelName,
+				Routes:    []perfmetrics.ModelRouteResult{},
+			},
+		})
+		return
+	}
 
 	lines, err := model.ListEnabledRouteLinesWithBindings()
 	if err != nil {

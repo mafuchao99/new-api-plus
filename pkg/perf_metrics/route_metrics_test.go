@@ -78,7 +78,7 @@ func TestUpsertRoutePerfMetricAccumulatesSameBucket(t *testing.T) {
 	assert.Equal(t, int64(10000), rows[0].GenerationMs)
 }
 
-func TestQueryRouteSummaryAllMergesDBAndHotBucketsWithIdleAndUnbound(t *testing.T) {
+func TestQueryRouteSummaryAllMergesDBAndHotBucketsAndSanitizesOutput(t *testing.T) {
 	setupRoutePerfTestDB(t)
 	now := time.Now().Unix()
 	prevBucket := bucketStart(now) - 3600
@@ -119,8 +119,20 @@ func TestQueryRouteSummaryAllMergesDBAndHotBucketsWithIdleAndUnbound(t *testing.
 		OutputTokens: 0,
 		GenerationMs: 2000,
 	})
+	// Unlisted internal model on route 10 — must be filtered out from public summary
+	Record(Sample{
+		Model:        "internal-secret-test-model",
+		Group:        "default",
+		RouteLineId:  10,
+		LatencyMs:    100,
+		HasTtft:      true,
+		TtftMs:       50,
+		Success:      false,
+		OutputTokens: 0,
+		GenerationMs: 100,
+	})
 
-	// Legacy unbound request (route_line_id = 0)
+	// Legacy unbound request (route_line_id = 0) — must not be exposed
 	Record(Sample{
 		Model:        "legacy-model",
 		Group:        "default",
@@ -138,7 +150,7 @@ func TestQueryRouteSummaryAllMergesDBAndHotBucketsWithIdleAndUnbound(t *testing.
 			RouteLineId:   10,
 			RouteLineName: "Codex Enterprise",
 			IsDefault:     false,
-			Models:        []string{"gpt-6-astra", "o4-mini-high", "o3-pro-idle"},
+			Models:        []string{"o4-mini-high", "gpt-6-astra", "o3-pro-idle"},
 		},
 		{
 			RouteLineId:   20,
@@ -150,51 +162,49 @@ func TestQueryRouteSummaryAllMergesDBAndHotBucketsWithIdleAndUnbound(t *testing.
 
 	result, err := QueryRouteSummaryAll(24, catalog)
 	require.NoError(t, err)
-	require.Len(t, result.Routes, 3)
+	require.Len(t, result.Routes, 2)
 
-	// Verify JSON serialization is valid (no NaN/Inf)
+	// Privacy: raw counts, unbound routes, and unlisted internal models must never appear in JSON
 	payload, err := common.Marshal(result)
 	require.NoError(t, err)
 	assert.NotEmpty(t, payload)
+	assert.NotContains(t, string(payload), "request_count")
+	assert.NotContains(t, string(payload), "success_count")
+	assert.NotContains(t, string(payload), "is_unbound")
+	assert.NotContains(t, string(payload), "legacy-model")
+	assert.NotContains(t, string(payload), "internal-secret-test-model")
 
-	// Route 10: weighted across 11 total requests (10 success, 1 failure => 90.91%, not 50% simple average)
+	// Global overview: weighted across 11 public requests (10 success, 1 failure => 90.91%)
+	assert.True(t, result.Summary.HasData)
+	assert.InDelta(t, 90.91, result.Summary.SuccessRate, 0.01)
+	assert.Equal(t, int64(300), result.Summary.AvgTtftMs)
+	assert.Len(t, result.Summary.Series, 2)
+
+	// Route 10: weighted across 11 requests, models sorted alphabetically by HasData desc + ModelName asc
 	r10 := result.Routes[0]
 	assert.Equal(t, "10", r10.RouteLineId)
 	assert.Equal(t, "Codex Enterprise", r10.RouteLineName)
 	assert.True(t, r10.HasData)
-	assert.Equal(t, int64(11), r10.RequestCount)
-	assert.Equal(t, int64(10), r10.SuccessCount)
 	assert.InDelta(t, 90.91, r10.SuccessRate, 0.01)
 	assert.Equal(t, int64(300), r10.AvgTtftMs)
+	assert.Len(t, r10.Series, 2)
 	require.Len(t, r10.Models, 3)
 	assert.Equal(t, "gpt-6-astra", r10.Models[0].ModelName)
 	assert.True(t, r10.Models[0].HasData)
-	assert.Equal(t, int64(10), r10.Models[0].RequestCount)
 	assert.Equal(t, "o4-mini-high", r10.Models[1].ModelName)
 	assert.True(t, r10.Models[1].HasData)
-	assert.Equal(t, int64(1), r10.Models[1].RequestCount)
 	assert.Equal(t, "o3-pro-idle", r10.Models[2].ModelName)
 	assert.False(t, r10.Models[2].HasData)
-	assert.Equal(t, int64(0), r10.Models[2].RequestCount)
 
-	// Route 20: idle route preserved with configured idle model
+	// Route 20: idle route preserved with configured idle model and empty series
 	r20 := result.Routes[1]
 	assert.Equal(t, "20", r20.RouteLineId)
 	assert.True(t, r20.IsDefault)
 	assert.False(t, r20.HasData)
-	assert.Equal(t, int64(0), r20.RequestCount)
+	assert.Empty(t, r20.Series)
 	require.Len(t, r20.Models, 1)
 	assert.Equal(t, "deepseek-r2", r20.Models[0].ModelName)
 	assert.False(t, r20.Models[0].HasData)
-
-	// Unbound bucket appended for route_line_id = 0
-	unbound := result.Routes[2]
-	assert.Equal(t, "0", unbound.RouteLineId)
-	assert.True(t, unbound.IsUnbound)
-	assert.True(t, unbound.HasData)
-	assert.Equal(t, int64(1), unbound.RequestCount)
-	require.Len(t, unbound.Models, 1)
-	assert.Equal(t, "legacy-model", unbound.Models[0].ModelName)
 }
 
 func TestQueryModelRoutesReturnsPerRouteSeriesAndIdleRoutes(t *testing.T) {

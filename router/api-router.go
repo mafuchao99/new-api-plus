@@ -40,7 +40,7 @@ func SetApiRouter(router *gin.Engine) {
 			perfMetricsRoute.GET("/routes", controller.GetModelRoutePerfMetrics)
 			perfMetricsRoute.GET("", controller.GetPerfMetrics)
 		}
-		apiRouter.GET("/perf-metrics/routes/summary", middleware.AdminAuth(), controller.GetRoutePerfMetricsSummary)
+		apiRouter.GET("/perf-metrics/routes/summary", middleware.UserAuth(), controller.GetRoutePerfMetricsSummary)
 		apiRouter.GET("/rankings", middleware.HeaderNavModuleAuth("rankings"), controller.GetRankings)
 		apiRouter.GET("/verification", middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), controller.SendEmailVerification)
 		apiRouter.GET("/reset_password", middleware.CriticalRateLimit(), middleware.TurnstileCheck(), controller.SendPasswordResetEmail)

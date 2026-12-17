@@ -65,8 +65,6 @@ export type RoutePerfModelSummary = {
   route_line_name: string
   model_name: string
   has_data: boolean
-  request_count: number
-  success_count: number
   success_rate: number
   avg_ttft_ms: number
   avg_latency_ms: number
@@ -78,22 +76,30 @@ export type RoutePerfSummary = {
   route_line_id: string
   route_line_name: string
   is_default?: boolean
-  is_unbound?: boolean
   has_data: boolean
-  request_count: number
-  success_count: number
   success_rate: number
   avg_ttft_ms: number
   avg_latency_ms: number
   avg_tps: number
   recent_success_rates: number[]
+  series: PerformanceSeriesPoint[]
   models: RoutePerfModelSummary[]
+}
+
+export type RoutePerfOverviewSummary = {
+  has_data: boolean
+  success_rate: number
+  avg_ttft_ms: number
+  avg_latency_ms: number
+  avg_tps: number
+  series: PerformanceSeriesPoint[]
 }
 
 export type RoutePerfSummaryData = {
   success: boolean
   message?: string
   data: {
+    summary: RoutePerfOverviewSummary
     routes: RoutePerfSummary[]
   }
 }

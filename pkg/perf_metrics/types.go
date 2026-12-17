@@ -73,8 +73,8 @@ type RouteModelSummary struct {
 	RouteLineName      string    `json:"route_line_name"`
 	ModelName          string    `json:"model_name"`
 	HasData            bool      `json:"has_data"`
-	RequestCount       int64     `json:"request_count"`
-	SuccessCount       int64     `json:"success_count"`
+	RequestCount       int64     `json:"-"`
+	SuccessCount       int64     `json:"-"`
 	SuccessRate        float64   `json:"success_rate"`
 	AvgTtftMs          int64     `json:"avg_ttft_ms"`
 	AvgLatencyMs       int64     `json:"avg_latency_ms"`
@@ -88,18 +88,29 @@ type RouteSummary struct {
 	IsDefault          bool                `json:"is_default,omitempty"`
 	IsUnbound          bool                `json:"is_unbound,omitempty"`
 	HasData            bool                `json:"has_data"`
-	RequestCount       int64               `json:"request_count"`
-	SuccessCount       int64               `json:"success_count"`
+	RequestCount       int64               `json:"-"`
+	SuccessCount       int64               `json:"-"`
 	SuccessRate        float64             `json:"success_rate"`
 	AvgTtftMs          int64               `json:"avg_ttft_ms"`
 	AvgLatencyMs       int64               `json:"avg_latency_ms"`
 	AvgTps             float64             `json:"avg_tps"`
 	RecentSuccessRates []float64           `json:"recent_success_rates"`
+	Series             []BucketPoint       `json:"series"`
 	Models             []RouteModelSummary `json:"models"`
 }
 
+type RouteOverviewSummary struct {
+	HasData      bool          `json:"has_data"`
+	SuccessRate  float64       `json:"success_rate"`
+	AvgTtftMs    int64         `json:"avg_ttft_ms"`
+	AvgLatencyMs int64         `json:"avg_latency_ms"`
+	AvgTps       float64       `json:"avg_tps"`
+	Series       []BucketPoint `json:"series"`
+}
+
 type RouteSummaryAllResult struct {
-	Routes []RouteSummary `json:"routes"`
+	Summary RouteOverviewSummary `json:"summary"`
+	Routes  []RouteSummary       `json:"routes"`
 }
 
 type ModelRouteResult struct {
