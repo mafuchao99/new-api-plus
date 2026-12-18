@@ -346,7 +346,7 @@ export function RuleEditor(props: RuleEditorProps) {
           <h3 className='text-foreground text-sm font-semibold'>
             {isEditing
               ? t('Edit Rule · {{name}}', { name: props.editingRule?.name })
-              : t('New Route Switch Rule')}
+              : t('New Traffic Risk Rule')}
           </h3>
           <p className='text-muted-foreground mt-0.5 text-xs'>
             {t(

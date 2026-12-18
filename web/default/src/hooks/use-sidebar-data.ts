@@ -29,9 +29,9 @@ import {
   ListTodo,
   MessageSquare,
   Radio,
-  Route,
   ServerCog,
   Settings,
+  ShieldAlert,
   Ticket,
   User,
   Users,
@@ -133,9 +133,9 @@ export function useSidebarData(): SidebarData {
             icon: Radio,
           },
           {
-            title: t('Route Switch Rules'),
+            title: t('Traffic Risk Control'),
             url: '/route-switch-rules',
-            icon: Route,
+            icon: ShieldAlert,
             requiredRole: ROLE.ADMIN,
           },
           {

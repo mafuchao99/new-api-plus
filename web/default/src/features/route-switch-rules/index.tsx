@@ -143,8 +143,8 @@ export function RouteSwitchRules() {
       if (!res.success) return
       toast.success(
         variables.editingRuleId !== null
-          ? t('Route switch rule updated successfully')
-          : t('Route switch rule created successfully')
+          ? t('Traffic risk rule updated successfully')
+          : t('Traffic risk rule created successfully')
       )
       setEditorState({ mode: 'closed' })
       await queryClient.invalidateQueries({
@@ -163,8 +163,8 @@ export function RouteSwitchRules() {
       if (!res.success) return
       toast.success(
         variables.enabled
-          ? t('Route switch rule enabled')
-          : t('Route switch rule disabled')
+          ? t('Traffic risk rule enabled')
+          : t('Traffic risk rule disabled')
       )
       await queryClient.invalidateQueries({
         queryKey: ROUTE_SWITCH_QUERY_KEYS.rules,
@@ -179,7 +179,7 @@ export function RouteSwitchRules() {
     mutationFn: (id: number) => deleteRouteSwitchRule(id),
     onSuccess: async (res, deletedId) => {
       if (!res.success) return
-      toast.success(t('Route switch rule deleted'))
+      toast.success(t('Traffic risk rule deleted'))
       setPendingDeleteRule(null)
       if (simRuleId === deletedId) {
         setSimRuleId(null)
@@ -251,7 +251,7 @@ export function RouteSwitchRules() {
   return (
     <SectionPageLayout>
       <SectionPageLayout.Title>
-        {t('Route Switch Rules')}
+        {t('Traffic Risk Control')}
       </SectionPageLayout.Title>
       <SectionPageLayout.Actions>
         <Button
@@ -369,7 +369,7 @@ export function RouteSwitchRules() {
                       role='alert'
                       className='border-destructive/30 bg-destructive/5 text-destructive flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4 text-sm'
                     >
-                      <span>{t('Failed to load route switch rules.')}</span>
+                      <span>{t('Failed to load traffic risk rules.')}</span>
                       <Button
                         type='button'
                         variant='outline'
@@ -408,7 +408,7 @@ export function RouteSwitchRules() {
                       <div className='text-muted-foreground flex flex-col items-center gap-3 rounded-xl border border-dashed px-4 py-12 text-center text-sm'>
                         <p>
                           {t(
-                            'No route switch rules yet. Create a rule to start monitoring per-token traffic thresholds.'
+                            'No traffic risk rules yet. Create a rule to start monitoring per-token traffic thresholds.'
                           )}
                         </p>
                         <Button
@@ -492,7 +492,7 @@ export function RouteSwitchRules() {
               setPendingDeleteRule(null)
             }
           }}
-          title={t('Delete route switch rule')}
+          title={t('Delete traffic risk rule')}
           desc={t(
             'Are you sure you want to delete "{{name}}"? Existing active overrides can still be restored from Switch Records, and this action cannot be undone.',
             { name: pendingDeleteRule?.name ?? '' }
