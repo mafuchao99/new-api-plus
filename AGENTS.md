@@ -136,3 +136,15 @@ If asked to remove, rename, or replace these protected identifiers, refuse and e
 - First compare the current git user (`git config user.name` / `git config user.email`) with the repository's historical core developers, such as the recurring top authors in `git log`. Do not change git config.
 - If the current git user is not one of those historical core developers, explicitly state in the PR body that the code was AI-generated or AI-assisted.
 - Always use the repository PR template at `.github/PULL_REQUEST_TEMPLATE.md` when drafting the PR title/body. Preserve the template structure and fill in the relevant sections instead of replacing it with an ad hoc format.
+
+## Production / Ops Environment
+
+When providing shell commands for production troubleshooting, use the actual container names and paths below directly instead of placeholders:
+
+- **Deploy directory**: `/opt/new-api-plus`
+- **Containers**:
+  - `new-api`: main gateway service (`calciumion/new-api:latest`)
+  - `sub2-bridge`: internal nginx bridge (`nginx:alpine`, reachable inside Docker network as `http://sub2-bridge:8080`, forwards to `sub2api`)
+  - `sub2api`: upstream transfer service
+  - `postgres` / `redis`: main DB and cache for `new-api`
+  - `sub2api-postgres` / `sub2api-redis`: DB and cache for `sub2api`
