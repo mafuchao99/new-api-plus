@@ -71,6 +71,63 @@
     }
   ],
   "paths": {
+    "/v1/requests/status": {
+      "get": {
+        "summary": "查询单次模型请求的执行和扣费状态",
+        "operationId": "getRequestStatus",
+        "description": "使用发起请求的同一把模型 API Key。两个 ID 参数必须且只能提供一个。原请求带 X-Oneapi-Client-Request-Id 时支持完整追踪。查不到记录时返回 unknown，不能据此推断未扣费。",
+        "parameters": [
+          {
+            "name": "client_request_id",
+            "in": "query",
+            "description": "原请求的 X-Oneapi-Client-Request-Id",
+            "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" }
+          },
+          {
+            "name": "request_id",
+            "in": "query",
+            "description": "原响应的 X-Oneapi-Request-Id",
+            "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "查询成功，原始模型请求是否成功请查看 data.status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean" },
+                    "message": { "type": "string" },
+                    "data": {
+                      "type": "object",
+                      "required": ["status", "billing_status"],
+                      "properties": {
+                        "request_id": { "type": "string" },
+                        "client_request_id": { "type": "string" },
+                        "model": { "type": "string" },
+                        "status": { "type": "string", "enum": ["processing", "succeeded", "failed", "unknown"] },
+                        "billing_status": { "type": "string", "enum": ["pre_charged", "refunding", "charged", "refunded", "not_charged", "unknown"] },
+                        "quota": { "type": "integer", "description": "结算额度" },
+                        "recorded_quota": { "type": "integer", "description": "仅供核对的消费日志额度，无法据此确认结算" },
+                        "created_at": { "type": "integer", "format": "int64" },
+                        "completed_at": { "type": "integer", "format": "int64" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "ID 缺失、重复或格式错误" },
+          "401": { "description": "API Key 无效或已禁用" },
+          "403": { "description": "IP 不允许或用户已禁用" },
+          "429": { "description": "查询频率过高" },
+          "503": { "description": "查询暂时不可用" }
+        }
+      }
+    },
     "/v1/models": {
       "get": {
         "summary": "获取模型列表",
@@ -192,7 +249,9 @@
         "tags": [
           "OpenAI格式(Chat)"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -254,7 +313,9 @@
         "tags": [
           "OpenAI格式(Responses)"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -294,7 +355,9 @@
         "tags": [
           "OpenAI格式(Responses)"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
 	        "requestBody": {
 	          "content": {
 	            "application/json": {
@@ -334,7 +397,9 @@
         "tags": [
           "图片生成/Qwen千问"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -450,7 +515,9 @@
         "tags": [
           "图片生成/Qwen千问"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1283,6 +1350,7 @@
           "Claude格式(Messages)"
         ],
         "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" },
           {
             "name": "anthropic-version",
             "in": "header",
@@ -1345,6 +1413,7 @@
           "Gemini格式"
         ],
         "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" },
           {
             "name": "model",
             "in": "path",
@@ -1470,6 +1539,7 @@
           "Gemini格式"
         ],
         "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" },
           {
             "name": "model",
             "in": "path",
@@ -1520,7 +1590,9 @@
         "tags": [
           "OpenAI格式(Embeddings)"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1560,7 +1632,9 @@
         "tags": [
           "文本补全(Completions)"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1600,7 +1674,9 @@
         "tags": [
           "OpenAI音频(Audio)"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
         "requestBody": {
           "content": {
             "multipart/form-data": {
@@ -1692,7 +1768,9 @@
         "tags": [
           "OpenAI音频(Audio)"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
         "requestBody": {
           "content": {
             "multipart/form-data": {
@@ -1759,7 +1837,9 @@
         "tags": [
           "OpenAI音频(Audio)"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1800,7 +1880,9 @@
         "tags": [
           "重排序(Rerank)"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1840,7 +1922,9 @@
         "tags": [
           "Moderations"
         ],
-        "parameters": [],
+        "parameters": [
+          { "$ref": "#/components/parameters/ClientRequestId" }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -2308,6 +2392,14 @@
     }
   },
   "components": {
+    "parameters": {
+      "ClientRequestId": {
+        "name": "X-Oneapi-Client-Request-Id",
+        "in": "header",
+        "description": "提供此 ID 即可启用 24 小时的请求追踪和去重，建议使用 UUID v4。同一 API Key 重复提交返回 409，登记不可用返回 503。可用 GET /v1/requests/status 核对。",
+        "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" }
+      }
+    },
     "schemas": {
       "ErrorResponse": {
         "type": "object",

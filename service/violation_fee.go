@@ -123,7 +123,11 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 		return false
 	}
 
-	if err := PostConsumeQuota(relayInfo, feeQuota, 0, true); err != nil {
+	err := PostConsumeQuota(relayInfo, feeQuota, 0, true)
+	if tracker := requestTracker(ctx); tracker != nil {
+		tracker.settlement(feeQuota, err, true)
+	}
+	if err != nil {
 		logger.LogError(ctx, fmt.Sprintf("failed to charge violation fee: %s", err.Error()))
 		return false
 	}

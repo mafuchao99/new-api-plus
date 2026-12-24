@@ -101,6 +101,14 @@ func GlobalAPIRateLimit() func(c *gin.Context) {
 	return defNext
 }
 
+// Status polling follows the API limits without using up the dashboard's budget.
+func RequestStatusRateLimit() gin.HandlerFunc {
+	if !common.GlobalApiRateLimitEnable {
+		return defNext
+	}
+	return rateLimitFactory(common.GlobalApiRateLimitNum, common.GlobalApiRateLimitDuration, "RS")
+}
+
 func CriticalRateLimit() func(c *gin.Context) {
 	if common.CriticalRateLimitEnable {
 		return rateLimitFactory(common.CriticalRateLimitNum, common.CriticalRateLimitDuration, "CT")

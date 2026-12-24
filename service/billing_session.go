@@ -102,22 +102,33 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	extraReserved := s.extraReserved
 	subscriptionId := s.relayInfo.SubscriptionId
 	funding := s.funding
+	tracker := requestTracker(c)
+	if tracker != nil {
+		tracker.refund("refunding")
+	}
 
 	gopool.Go(func() {
+		refundStatus := "refunded"
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
+			refundStatus = "unknown"
 			common.SysLog("error refunding billing source: " + err.Error())
 		}
 		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
 			if err := model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved)); err != nil {
+				refundStatus = "unknown"
 				common.SysLog("error refunding subscription extra reserved quota: " + err.Error())
 			}
 		}
 		// 2) 退还令牌额度
 		if tokenConsumed > 0 && !isPlayground {
 			if err := model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed); err != nil {
+				refundStatus = "unknown"
 				common.SysLog("error refunding token quota: " + err.Error())
 			}
+		}
+		if tracker != nil {
+			tracker.refund(refundStatus)
 		}
 	})
 }

@@ -119,6 +119,25 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
+	tracker, newAPIError := beginRelayTracking(c)
+	if newAPIError != nil {
+		return
+	}
+	var relaySucceeded bool
+	if tracker != nil {
+		// Run once, after all channel attempts and the refund/fee handler.
+		defer func() {
+			switch {
+			case newAPIError != nil:
+				tracker.Finish("failed")
+			case relaySucceeded:
+				tracker.Finish("succeeded")
+			default:
+				tracker.Finish("unknown")
+			}
+		}()
+	}
+
 	request, err := helper.GetAndValidateRequest(c, relayFormat)
 	if err != nil {
 		// Map "request body too large" to 413 so clients can handle it correctly
@@ -258,6 +277,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		if newAPIError == nil {
 			relayInfo.LastError = nil
+			if tracker != nil {
+				stream := relayInfo.StreamStatus
+				relaySucceeded = c.Writer.Status() < 400 && stream.IsNormalEnd() && !stream.HasErrors() && !stream.EndedWithoutEvent() &&
+					!common.GetContextKeyBool(c, constant.ContextKeyStreamErrorSent)
+			}
 			return
 		}
 

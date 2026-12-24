@@ -222,6 +222,16 @@ func TokenOrUserAuth() func(c *gin.Context) {
 // 令牌已过期或额度耗尽时仍允许访问，但显式禁用的令牌会被拒绝。
 // 仍然检查用户是否被封禁。
 func TokenAuthReadOnly() func(c *gin.Context) {
+	return readOnlyTokenAuth(false)
+}
+
+// RequestStatusAuth allows checking the last request after the key ran out of
+// quota, while retaining the IP restrictions of the original relay request.
+func RequestStatusAuth() gin.HandlerFunc {
+	return readOnlyTokenAuth(true)
+}
+
+func readOnlyTokenAuth(checkIP bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		key := c.Request.Header.Get("Authorization")
 		if key == "" {
@@ -255,6 +265,13 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			}
 			c.Abort()
 			return
+		}
+
+		if checkIP {
+			if allowed := token.GetIpLimits(); len(allowed) > 0 && !common.IsIpInCIDRList(net.ParseIP(c.ClientIP()), allowed) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "message": "IP not allowed"})
+				return
+			}
 		}
 
 		// TokenAuthReadOnly must keep allowing other token states to query read-only

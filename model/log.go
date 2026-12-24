@@ -132,6 +132,18 @@ func formatUserLogs(logs []*Log, startIdx int) {
 	assignDisplayLogIds(logs, startIdx)
 }
 
+// FindRequestConsumption returns only billing evidence for the original API key.
+func FindRequestConsumption(ctx context.Context, userID, tokenID int, requestID string) (*Log, error) {
+	var entry Log
+	err := LOG_DB.WithContext(ctx).Select("model_name", "quota").
+		Where("user_id = ? AND token_id = ? AND request_id = ? AND type = ?", userID, tokenID, requestID, LogTypeConsume).
+		Take(&entry).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	return &entry, err
+}
+
 func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	order := "id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {

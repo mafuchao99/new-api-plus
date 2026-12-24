@@ -35,6 +35,13 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 		)
 	}
 	session, apiErr := NewBillingSession(c, relayInfo, preConsumedQuota)
+	if tracker := requestTracker(c); tracker != nil {
+		if apiErr != nil {
+			tracker.settlement(0, apiErr, false)
+		} else if session.GetPreConsumedQuota() > 0 {
+			tracker.precharged()
+		}
+	}
 	if apiErr != nil {
 		return apiErr
 	}
@@ -71,7 +78,11 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 			))
 		}
 
-		if err := relayInfo.Billing.Settle(actualQuota); err != nil {
+		err := relayInfo.Billing.Settle(actualQuota)
+		if tracker := requestTracker(ctx); tracker != nil {
+			tracker.settlement(actualQuota, err, false)
+		}
+		if err != nil {
 			return err
 		}
 
@@ -88,8 +99,12 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 
 	// 回退：无 BillingSession 时使用旧路径
 	quotaDelta := actualQuota - relayInfo.FinalPreConsumedQuota
+	var err error
 	if quotaDelta != 0 {
-		return PostConsumeQuota(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true)
+		err = PostConsumeQuota(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true)
 	}
-	return nil
+	if tracker := requestTracker(ctx); tracker != nil {
+		tracker.settlement(actualQuota, err, false)
+	}
+	return err
 }

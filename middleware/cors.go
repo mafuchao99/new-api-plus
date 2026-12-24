@@ -6,12 +6,23 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func CORS() gin.HandlerFunc {
+func corsConfig() cors.Config {
 	config := cors.DefaultConfig()
 	config.AllowAllOrigins = true
 	config.AllowCredentials = true
 	config.AllowMethods = []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}
 	config.AllowHeaders = []string{"*"}
+	return config
+}
+
+func CORS() gin.HandlerFunc {
+	return cors.New(corsConfig())
+}
+
+func RelayCORS() gin.HandlerFunc {
+	config := corsConfig()
+	config.ExposeHeaders = []string{common.RequestIdKey}
+	config.AllowHeaders = []string{"*", "Authorization", "Content-Type", common.ClientRequestIdKey}
 	return cors.New(config)
 }
 
