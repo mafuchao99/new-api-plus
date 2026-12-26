@@ -43,13 +43,24 @@ import type { RoutePerfModelSummary } from '@/features/performance-metrics/types
 import { cn } from '@/lib/utils'
 
 import { getHealthTier, inferModelFamily } from '../lib/health-status'
-import type { ModelHealthFilter, ModelSortMode } from '../types'
+import {
+  diagnoseLatencyDistribution,
+  formatPercentileValue,
+  getLatencyStatLabelKey,
+  resolveLatencyValue,
+} from '../lib/percentiles'
+import type {
+  LatencyStatMode,
+  ModelHealthFilter,
+  ModelSortMode,
+} from '../types'
 
 const PAGE_SIZE = 12
 
 type ModelHealthTableProps = {
   models: RoutePerfModelSummary[]
   showRouteColumn: boolean
+  statMode: LatencyStatMode
   healthFilter: ModelHealthFilter
   sortMode: ModelSortMode
   onHealthFilterChange: (filter: ModelHealthFilter) => void
@@ -58,26 +69,53 @@ type ModelHealthTableProps = {
   onSelectRoute: (routeId: string) => void
 }
 
+function compareOptionalDesc(a: number | null, b: number | null): number {
+  const aHas = a !== null ? 1 : 0
+  const bHas = b !== null ? 1 : 0
+  if (aHas !== bHas) return bHas - aHas
+  if (a !== null && b !== null && b !== a) {
+    return b - a
+  }
+  return 0
+}
+
 function compareModels(
   a: RoutePerfModelSummary,
   b: RoutePerfModelSummary,
-  sortMode: ModelSortMode
+  sortMode: ModelSortMode,
+  statMode: LatencyStatMode
 ): number {
   const aActive = a.has_data ? 1 : 0
   const bActive = b.has_data ? 1 : 0
   if (aActive !== bActive) return bActive - aActive
 
+  const aTtft = resolveLatencyValue(a.avg_ttft_ms, a.ttft_percentiles, statMode).ms
+  const bTtft = resolveLatencyValue(b.avg_ttft_ms, b.ttft_percentiles, statMode).ms
+  const aLat = resolveLatencyValue(
+    a.avg_latency_ms,
+    a.latency_percentiles,
+    statMode
+  ).ms
+  const bLat = resolveLatencyValue(
+    b.avg_latency_ms,
+    b.latency_percentiles,
+    statMode
+  ).ms
+
   if (sortMode === 'success_asc') {
     if (a.success_rate !== b.success_rate) {
       return a.success_rate - b.success_rate
     }
+    const latCmp = compareOptionalDesc(aLat, bLat)
+    if (latCmp !== 0) return latCmp
     return b.avg_latency_ms - a.avg_latency_ms
   }
   if (sortMode === 'ttft_desc') {
-    if (b.avg_ttft_ms !== a.avg_ttft_ms) {
-      return b.avg_ttft_ms - a.avg_ttft_ms
-    }
-    return b.avg_latency_ms - a.avg_latency_ms
+    const ttftCmp = compareOptionalDesc(aTtft, bTtft)
+    if (ttftCmp !== 0) return ttftCmp
+    const latCmp = compareOptionalDesc(aLat, bLat)
+    if (latCmp !== 0) return latCmp
+    return b.avg_ttft_ms - a.avg_ttft_ms
   }
   if (sortMode === 'tps_desc') {
     if (b.avg_tps !== a.avg_tps) {
@@ -155,15 +193,29 @@ export function ModelHealthTable(props: ModelHealthTableProps) {
       return true
     })
 
-    return [...filtered].sort((a, b) => compareModels(a, b, props.sortMode))
+    return [...filtered].sort((a, b) =>
+      compareModels(a, b, props.sortMode, props.statMode)
+    )
   }, [
     props.models,
     props.healthFilter,
     props.sortMode,
+    props.statMode,
     searchQuery,
     effectiveFamilyFilter,
     effectiveHideIdle,
   ])
+
+  const maxTtftScaleMs = useMemo(() => {
+    let maxVal = 30_000
+    for (const m of filteredModels) {
+      const p99 = m.ttft_percentiles?.p99_ms ?? m.avg_ttft_ms
+      if (p99 > maxVal) maxVal = p99
+    }
+    return maxVal
+  }, [filteredModels])
+
+  const statTag = t(getLatencyStatLabelKey(props.statMode))
 
   const totalPages = Math.max(1, Math.ceil(filteredModels.length / PAGE_SIZE))
   const safePage = Math.min(page, totalPages)
@@ -376,10 +428,10 @@ export function ModelHealthTable(props: ModelHealthTableProps) {
                 {t('Success rate')}
               </th>
               <th className='px-2.5 py-2.5 text-right font-medium'>
-                {t('TTFT')}
+                {t('TTFT')} ({statTag})
               </th>
               <th className='hidden px-2.5 py-2.5 text-right font-medium sm:table-cell'>
-                {t('Avg Latency')}
+                {t('End-to-End')} ({statTag})
               </th>
               <th className='px-2.5 py-2.5 text-right font-medium'>
                 {t('TPS')}
@@ -401,6 +453,32 @@ export function ModelHealthTable(props: ModelHealthTableProps) {
               pageModels.map((model) => {
                 const tier = getHealthTier(model.has_data, model.success_rate)
                 const isIdle = tier === 'idle'
+                const ttftPct = model.ttft_percentiles
+                const latPct = model.latency_percentiles
+                const displayTtft = resolveLatencyValue(
+                  model.avg_ttft_ms,
+                  ttftPct,
+                  props.statMode
+                )
+                const displayLat = resolveLatencyValue(
+                  model.avg_latency_ms,
+                  latPct,
+                  props.statMode
+                )
+                const diagnosis = diagnoseLatencyDistribution(ttftPct)
+                const matchedTtftMeanMs = ttftPct?.mean_ms ?? model.avg_ttft_ms
+                const p50LeftPct = ttftPct
+                  ? Math.min(100, (ttftPct.p50_ms / maxTtftScaleMs) * 100)
+                  : 0
+                const p90LeftPct = ttftPct
+                  ? Math.min(100, (ttftPct.p90_ms / maxTtftScaleMs) * 100)
+                  : 0
+                const p99LeftPct = ttftPct
+                  ? Math.min(100, (ttftPct.p99_ms / maxTtftScaleMs) * 100)
+                  : 0
+                const avgLeftPct = ttftPct
+                  ? Math.min(99, (matchedTtftMeanMs / maxTtftScaleMs) * 100)
+                  : 0
 
                 return (
                   <tr
@@ -409,9 +487,29 @@ export function ModelHealthTable(props: ModelHealthTableProps) {
                     className='hover:bg-muted/35 group cursor-pointer transition-colors'
                   >
                     <td className='px-4 py-2.5'>
-                      <span className='font-mono text-[12px] font-medium whitespace-nowrap'>
-                        {model.model_name}
-                      </span>
+                      <div className='flex flex-wrap items-center gap-1.5'>
+                        <span className='font-mono text-[12px] font-medium whitespace-nowrap'>
+                          {model.model_name}
+                        </span>
+                        {!isIdle && diagnosis?.kind === 'tail_skew' && (
+                          <Badge
+                            variant='outline'
+                            className='h-4 border-amber-500/30 bg-amber-500/10 px-1.5 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-300'
+                          >
+                            {t('Tail skew {{ratio}}x', {
+                              ratio: diagnosis.meanToMedianRatio.toFixed(1),
+                            })}
+                          </Badge>
+                        )}
+                        {!isIdle && diagnosis?.kind === 'consistently_slow' && (
+                          <Badge
+                            variant='outline'
+                            className='h-4 border-blue-500/30 bg-blue-500/10 px-1.5 text-[10px] font-medium text-blue-700 dark:text-blue-300'
+                          >
+                            {t('Consistently slow')}
+                          </Badge>
+                        )}
+                      </div>
                     </td>
 
                     {props.showRouteColumn && (
@@ -470,12 +568,89 @@ export function ModelHealthTable(props: ModelHealthTableProps) {
                       )}
                     </td>
 
-                    <td className='px-2.5 py-2.5 text-right font-mono whitespace-nowrap tabular-nums'>
-                      {formatLatency(model.avg_ttft_ms)}
+                    <td className='px-2.5 py-2.5 text-right whitespace-nowrap'>
+                      {isIdle ? (
+                        <span className='text-muted-foreground font-mono'>
+                          —
+                        </span>
+                      ) : (
+                        <div className='inline-flex flex-col items-end gap-0.5'>
+                          <span className='font-mono font-semibold tabular-nums'>
+                            {formatPercentileValue(
+                              displayTtft.ms,
+                              displayTtft.overflow
+                            )}
+                          </span>
+                          {ttftPct ? (
+                            <>
+                              <div
+                                className='bg-muted relative h-1.5 w-24 overflow-hidden rounded-full'
+                                title={`P50 ${formatPercentileValue(ttftPct.p50_ms, ttftPct.p50_overflow)} · ${t('Avg')} ${formatLatency(matchedTtftMeanMs)} · P90 ${formatPercentileValue(ttftPct.p90_ms, ttftPct.p90_overflow)} · P99 ${formatPercentileValue(ttftPct.p99_ms, ttftPct.p99_overflow)}`}
+                              >
+                                <div
+                                  className='absolute top-0 bottom-0 rounded-full bg-blue-500/75'
+                                  style={{
+                                    left: `${p50LeftPct}%`,
+                                    width: `${Math.max(2, p90LeftPct - p50LeftPct)}%`,
+                                  }}
+                                />
+                                <div
+                                  className='absolute top-0 bottom-0 bg-amber-500/80'
+                                  style={{
+                                    left: `${p90LeftPct}%`,
+                                    width: `${Math.max(2, p99LeftPct - p90LeftPct)}%`,
+                                  }}
+                                />
+                                <div
+                                  className='absolute top-0 bottom-0 w-0.5 bg-red-500'
+                                  style={{ left: `${avgLeftPct}%` }}
+                                />
+                              </div>
+                              <span className='text-muted-foreground font-mono text-[10px] tabular-nums'>
+                                {props.statMode === 'avg'
+                                  ? `P50 ${formatPercentileValue(ttftPct.p50_ms, ttftPct.p50_overflow)} · P99 ${formatPercentileValue(ttftPct.p99_ms, ttftPct.p99_overflow)}`
+                                  : `P90 ${formatPercentileValue(ttftPct.p90_ms, ttftPct.p90_overflow)} · ${t('Avg')} ${formatLatency(model.avg_ttft_ms)}`}
+                              </span>
+                            </>
+                          ) : (
+                            props.statMode !== 'avg' &&
+                            model.avg_ttft_ms > 0 && (
+                              <span className='text-muted-foreground font-mono text-[10px] tabular-nums'>
+                                {t('Avg')} {formatLatency(model.avg_ttft_ms)}
+                              </span>
+                            )
+                          )}
+                        </div>
+                      )}
                     </td>
 
-                    <td className='text-muted-foreground hidden px-2.5 py-2.5 text-right font-mono whitespace-nowrap tabular-nums sm:table-cell'>
-                      {formatLatency(model.avg_latency_ms)}
+                    <td className='text-muted-foreground hidden px-2.5 py-2.5 text-right whitespace-nowrap sm:table-cell'>
+                      {isIdle ? (
+                        <span className='font-mono'>—</span>
+                      ) : (
+                        <div className='inline-flex flex-col items-end gap-0.5'>
+                          <span className='text-foreground font-mono font-medium tabular-nums'>
+                            {formatPercentileValue(
+                              displayLat.ms,
+                              displayLat.overflow
+                            )}
+                          </span>
+                          {latPct ? (
+                            <span className='text-muted-foreground font-mono text-[10px] tabular-nums'>
+                              {props.statMode === 'avg'
+                                ? `P50 ${formatPercentileValue(latPct.p50_ms, latPct.p50_overflow)} · P99 ${formatPercentileValue(latPct.p99_ms, latPct.p99_overflow)}`
+                                : `P90 ${formatPercentileValue(latPct.p90_ms, latPct.p90_overflow)} · ${t('Avg')} ${formatLatency(model.avg_latency_ms)}`}
+                            </span>
+                          ) : (
+                            props.statMode !== 'avg' &&
+                            model.avg_latency_ms > 0 && (
+                              <span className='text-muted-foreground font-mono text-[10px] tabular-nums'>
+                                {t('Avg')} {formatLatency(model.avg_latency_ms)}
+                              </span>
+                            )
+                          )}
+                        </div>
+                      )}
                     </td>
 
                     <td className='px-2.5 py-2.5 text-right font-mono whitespace-nowrap tabular-nums'>

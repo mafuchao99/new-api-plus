@@ -21,7 +21,7 @@ func normalizeQueryHours(hours int) int {
 	return hours
 }
 
-func addCounters(dst *counters, src counters) {
+func addRouteCounters(dst *routeCounters, src routeCounters) {
 	if src.requestCount == 0 {
 		return
 	}
@@ -32,13 +32,29 @@ func addCounters(dst *counters, src counters) {
 	dst.ttftCount += src.ttftCount
 	dst.outputTokens += src.outputTokens
 	dst.generationMs += src.generationMs
+	dst.histTtftSumMs += src.histTtftSumMs
+	dst.histLatencySumMs += src.histLatencySumMs
+	addHistogram(&dst.ttftHist, src.ttftHist)
+	addHistogram(&dst.latencyHist, src.latencyHist)
 }
 
 func roundTwoDecimals(v float64) float64 {
 	return math.Round(v*100) / 100
 }
 
-func buildBucketSeries(buckets map[int64]counters) []BucketPoint {
+func routeBucketPoint(ts int64, value routeCounters) BucketPoint {
+	return BucketPoint{
+		Ts:                 ts,
+		AvgTtftMs:          avg(value.ttftSumMs, value.ttftCount),
+		AvgLatencyMs:       avg(value.totalLatencyMs, value.requestCount),
+		SuccessRate:        successRate(value.counters),
+		AvgTps:             avgTps(value.counters),
+		TtftPercentiles:    computePercentiles(value.ttftHist, value.histTtftSumMs),
+		LatencyPercentiles: computePercentiles(value.latencyHist, value.histLatencySumMs),
+	}
+}
+
+func buildRouteBucketSeries(buckets map[int64]routeCounters) []BucketPoint {
 	if len(buckets) == 0 {
 		return []BucketPoint{}
 	}
@@ -52,12 +68,60 @@ func buildBucketSeries(buckets map[int64]counters) []BucketPoint {
 
 	series := make([]BucketPoint, 0, len(timestamps))
 	for _, ts := range timestamps {
-		pt := bucketPoint(ts, buckets[ts])
+		pt := routeBucketPoint(ts, buckets[ts])
 		pt.SuccessRate = roundTwoDecimals(pt.SuccessRate)
 		pt.AvgTps = roundTwoDecimals(pt.AvgTps)
 		series = append(series, pt)
 	}
 	return series
+}
+
+func recentRateSuccessRates(buckets map[int64]rateCounter, limit int) []float64 {
+	if len(buckets) == 0 || limit <= 0 {
+		return nil
+	}
+	timestamps := make([]int64, 0, len(buckets))
+	for ts := range buckets {
+		timestamps = append(timestamps, ts)
+	}
+	sort.Slice(timestamps, func(i, j int) bool {
+		return timestamps[i] < timestamps[j]
+	})
+	if len(timestamps) > limit {
+		timestamps = timestamps[len(timestamps)-limit:]
+	}
+	rates := make([]float64, 0, len(timestamps))
+	for _, ts := range timestamps {
+		rc := buckets[ts]
+		if rc.requestCount <= 0 {
+			rates = append(rates, 0)
+			continue
+		}
+		rate := float64(rc.successCount) / float64(rc.requestCount) * 100
+		rates = append(rates, roundTwoDecimals(rate))
+	}
+	return rates
+}
+
+func recentRouteSuccessRates(buckets map[int64]routeCounters, limit int) []float64 {
+	if len(buckets) == 0 || limit <= 0 {
+		return nil
+	}
+	timestamps := make([]int64, 0, len(buckets))
+	for ts := range buckets {
+		timestamps = append(timestamps, ts)
+	}
+	sort.Slice(timestamps, func(i, j int) bool {
+		return timestamps[i] < timestamps[j]
+	})
+	if len(timestamps) > limit {
+		timestamps = timestamps[len(timestamps)-limit:]
+	}
+	rates := make([]float64, 0, len(timestamps))
+	for _, ts := range timestamps {
+		rates = append(rates, roundTwoDecimals(successRate(buckets[ts].counters)))
+	}
+	return rates
 }
 
 func QueryRouteSummaryAll(hours int, routeCatalog []RouteCatalogEntry) (RouteSummaryAllResult, error) {
@@ -71,17 +135,16 @@ func QueryRouteSummaryAll(hours int, routeCatalog []RouteCatalogEntry) (RouteSum
 		if entry.RouteLineId <= 0 {
 			continue
 		}
-		if _, exists := allowedModelsByRoute[entry.RouteLineId]; exists {
-			continue
+		if _, exists := allowedModelsByRoute[entry.RouteLineId]; !exists {
+			allowedIds = append(allowedIds, entry.RouteLineId)
+			allowedModelsByRoute[entry.RouteLineId] = make(map[string]struct{}, len(entry.Models))
 		}
-		allowedIds = append(allowedIds, entry.RouteLineId)
-		modelSet := make(map[string]struct{}, len(entry.Models))
+		modelSet := allowedModelsByRoute[entry.RouteLineId]
 		for _, m := range entry.Models {
 			if m != "" {
 				modelSet[m] = struct{}{}
 			}
 		}
-		allowedModelsByRoute[entry.RouteLineId] = modelSet
 	}
 
 	if len(allowedIds) == 0 {
@@ -97,70 +160,88 @@ func QueryRouteSummaryAll(hours int, routeCatalog []RouteCatalogEntry) (RouteSum
 	}
 
 	type routeAgg struct {
-		total        counters
-		buckets      map[int64]counters
-		modelTotals  map[string]counters
-		modelBuckets map[string]map[int64]counters
+		total            routeCounters
+		buckets          map[int64]routeCounters
+		modelTotals      map[string]routeCounters
+		modelRateBuckets map[string]map[int64]rateCounter
 	}
 	aggs := make(map[int]*routeAgg, len(allowedIds))
-	globalTotal := counters{}
-	globalBuckets := make(map[int64]counters)
+	globalTotal := routeCounters{}
+	globalBuckets := make(map[int64]routeCounters)
 
-	mergeSample := func(routeId int, modelName string, bucketTs int64, value counters) {
-		if value.requestCount == 0 || modelName == "" {
-			return
+	isVisibleModel := func(routeId int, modelName string) bool {
+		if modelName == "" {
+			return false
 		}
 		modelSet, ok := allowedModelsByRoute[routeId]
 		if !ok {
-			return
+			return false
 		}
-		if _, allowed := modelSet[modelName]; !allowed {
+		_, allowed := modelSet[modelName]
+		return allowed
+	}
+
+	mergeSample := func(routeId int, modelName string, bucketTs int64, value routeCounters) {
+		if value.requestCount == 0 {
 			return
 		}
 
-		addCounters(&globalTotal, value)
+		addRouteCounters(&globalTotal, value)
 		gb := globalBuckets[bucketTs]
-		addCounters(&gb, value)
+		addRouteCounters(&gb, value)
 		globalBuckets[bucketTs] = gb
 
 		agg, ok := aggs[routeId]
 		if !ok {
 			agg = &routeAgg{
-				buckets:      make(map[int64]counters),
-				modelTotals:  make(map[string]counters),
-				modelBuckets: make(map[string]map[int64]counters),
+				buckets:          make(map[int64]routeCounters),
+				modelTotals:      make(map[string]routeCounters),
+				modelRateBuckets: make(map[string]map[int64]rateCounter),
 			}
 			aggs[routeId] = agg
 		}
-		addCounters(&agg.total, value)
+		addRouteCounters(&agg.total, value)
 
 		rb := agg.buckets[bucketTs]
-		addCounters(&rb, value)
+		addRouteCounters(&rb, value)
 		agg.buckets[bucketTs] = rb
 
 		mt := agg.modelTotals[modelName]
-		addCounters(&mt, value)
+		addRouteCounters(&mt, value)
 		agg.modelTotals[modelName] = mt
 
-		mb, ok := agg.modelBuckets[modelName]
+		// Keep only lightweight request/success counters per (model, bucketTs) for sparklines.
+		mb, ok := agg.modelRateBuckets[modelName]
 		if !ok {
-			mb = make(map[int64]counters)
-			agg.modelBuckets[modelName] = mb
+			mb = make(map[int64]rateCounter)
+			agg.modelRateBuckets[modelName] = mb
 		}
-		b := mb[bucketTs]
-		addCounters(&b, value)
-		mb[bucketTs] = b
+		rc := mb[bucketTs]
+		rc.requestCount += value.requestCount
+		rc.successCount += value.successCount
+		mb[bucketTs] = rc
 	}
 
 	for _, row := range rows {
-		mergeSample(row.RouteLineId, row.ModelName, row.BucketTs, counters{
-			requestCount:   row.RequestCount,
-			successCount:   row.SuccessCount,
-			totalLatencyMs: row.TotalLatencyMs,
-			ttftSumMs:      row.TtftSumMs,
-			ttftCount:      row.TtftCount,
-			outputTokens:   row.OutputTokens,
-			generationMs:   row.GenerationMs,
+		if row.RequestCount == 0 || !isVisibleModel(row.RouteLineId, row.ModelName) {
+			continue
+		}
+		ttftHist, _ := model.ParsePerfHistogramJSON(row.TtftHist)
+		latencyHist, _ := model.ParsePerfHistogramJSON(row.LatencyHist)
+		mergeSample(row.RouteLineId, row.ModelName, row.BucketTs, routeCounters{
+			counters: counters{
+				requestCount:   row.RequestCount,
+				successCount:   row.SuccessCount,
+				totalLatencyMs: row.TotalLatencyMs,
+				ttftSumMs:      row.TtftSumMs,
+				ttftCount:      row.TtftCount,
+				outputTokens:   row.OutputTokens,
+				generationMs:   row.GenerationMs,
+			},
+			histTtftSumMs:    row.HistTtftSumMs,
+			histLatencySumMs: row.HistLatencySumMs,
+			ttftHist:         ttftHist,
+			latencyHist:      latencyHist,
 		})
 	}
 
@@ -169,10 +250,10 @@ func QueryRouteSummaryAll(hours int, routeCatalog []RouteCatalogEntry) (RouteSum
 		if k.bucketTs < startTs || k.bucketTs > endTs {
 			return true
 		}
-		if _, ok := allowedModelsByRoute[k.routeLineId]; !ok {
+		if !isVisibleModel(k.routeLineId, k.model) {
 			return true
 		}
-		snap := value.(*atomicBucket).snapshot()
+		snap := value.(*routeBucket).snapshot()
 		if snap.requestCount == 0 {
 			return true
 		}
@@ -197,7 +278,7 @@ func QueryRouteSummaryAll(hours int, routeCatalog []RouteCatalogEntry) (RouteSum
 
 			if agg != nil {
 				if total, ok := agg.modelTotals[modelName]; ok && total.requestCount > 0 {
-					recent := recentSuccessRates(agg.modelBuckets[modelName], routeRecentSparkLimit)
+					recent := recentRateSuccessRates(agg.modelRateBuckets[modelName], routeRecentSparkLimit)
 					if recent == nil {
 						recent = []float64{}
 					}
@@ -208,11 +289,13 @@ func QueryRouteSummaryAll(hours int, routeCatalog []RouteCatalogEntry) (RouteSum
 						HasData:            true,
 						RequestCount:       total.requestCount,
 						SuccessCount:       total.successCount,
-						SuccessRate:        roundTwoDecimals(successRate(total)),
+						SuccessRate:        roundTwoDecimals(successRate(total.counters)),
 						AvgTtftMs:          avg(total.ttftSumMs, total.ttftCount),
 						AvgLatencyMs:       avg(total.totalLatencyMs, total.requestCount),
-						AvgTps:             roundTwoDecimals(avgTps(total)),
+						AvgTps:             roundTwoDecimals(avgTps(total.counters)),
 						RecentSuccessRates: recent,
+						TtftPercentiles:    computePercentiles(total.ttftHist, total.histTtftSumMs),
+						LatencyPercentiles: computePercentiles(total.latencyHist, total.histLatencySumMs),
 					})
 					continue
 				}
@@ -247,7 +330,7 @@ func QueryRouteSummaryAll(hours int, routeCatalog []RouteCatalogEntry) (RouteSum
 			}
 		}
 
-		recent := recentSuccessRates(agg.buckets, routeRecentSparkLimit)
+		recent := recentRouteSuccessRates(agg.buckets, routeRecentSparkLimit)
 		if recent == nil {
 			recent = []float64{}
 		}
@@ -258,13 +341,15 @@ func QueryRouteSummaryAll(hours int, routeCatalog []RouteCatalogEntry) (RouteSum
 			HasData:            true,
 			RequestCount:       agg.total.requestCount,
 			SuccessCount:       agg.total.successCount,
-			SuccessRate:        roundTwoDecimals(successRate(agg.total)),
+			SuccessRate:        roundTwoDecimals(successRate(agg.total.counters)),
 			AvgTtftMs:          avg(agg.total.ttftSumMs, agg.total.ttftCount),
 			AvgLatencyMs:       avg(agg.total.totalLatencyMs, agg.total.requestCount),
-			AvgTps:             roundTwoDecimals(avgTps(agg.total)),
+			AvgTps:             roundTwoDecimals(avgTps(agg.total.counters)),
 			RecentSuccessRates: recent,
-			Series:             buildBucketSeries(agg.buckets),
+			Series:             buildRouteBucketSeries(agg.buckets),
 			Models:             models,
+			TtftPercentiles:    computePercentiles(agg.total.ttftHist, agg.total.histTtftSumMs),
+			LatencyPercentiles: computePercentiles(agg.total.latencyHist, agg.total.histLatencySumMs),
 		}
 	}
 
@@ -278,13 +363,15 @@ func QueryRouteSummaryAll(hours int, routeCatalog []RouteCatalogEntry) (RouteSum
 
 	overview := RouteOverviewSummary{
 		HasData: globalTotal.requestCount > 0,
-		Series:  buildBucketSeries(globalBuckets),
+		Series:  buildRouteBucketSeries(globalBuckets),
 	}
 	if globalTotal.requestCount > 0 {
-		overview.SuccessRate = roundTwoDecimals(successRate(globalTotal))
+		overview.SuccessRate = roundTwoDecimals(successRate(globalTotal.counters))
 		overview.AvgTtftMs = avg(globalTotal.ttftSumMs, globalTotal.ttftCount)
 		overview.AvgLatencyMs = avg(globalTotal.totalLatencyMs, globalTotal.requestCount)
-		overview.AvgTps = roundTwoDecimals(avgTps(globalTotal))
+		overview.AvgTps = roundTwoDecimals(avgTps(globalTotal.counters))
+		overview.TtftPercentiles = computePercentiles(globalTotal.ttftHist, globalTotal.histTtftSumMs)
+		overview.LatencyPercentiles = computePercentiles(globalTotal.latencyHist, globalTotal.histLatencySumMs)
 	}
 
 	return RouteSummaryAllResult{
@@ -311,18 +398,18 @@ func QueryModelRoutes(modelName string, hours int, routeCatalog []RouteCatalogEn
 		routeIdSet[entry.RouteLineId] = struct{}{}
 	}
 
-	routeBuckets := make(map[int]map[int64]counters, len(routeIds))
-	mergeBucket := func(routeId int, bucketTs int64, value counters) {
+	routeBuckets := make(map[int]map[int64]routeCounters, len(routeIds))
+	mergeBucket := func(routeId int, bucketTs int64, value routeCounters) {
 		if value.requestCount == 0 {
 			return
 		}
 		buckets, ok := routeBuckets[routeId]
 		if !ok {
-			buckets = make(map[int64]counters)
+			buckets = make(map[int64]routeCounters)
 			routeBuckets[routeId] = buckets
 		}
 		cur := buckets[bucketTs]
-		addCounters(&cur, value)
+		addRouteCounters(&cur, value)
 		buckets[bucketTs] = cur
 	}
 
@@ -332,14 +419,25 @@ func QueryModelRoutes(modelName string, hours int, routeCatalog []RouteCatalogEn
 			return ModelRouteQueryResult{}, err
 		}
 		for _, row := range rows {
-			mergeBucket(row.RouteLineId, row.BucketTs, counters{
-				requestCount:   row.RequestCount,
-				successCount:   row.SuccessCount,
-				totalLatencyMs: row.TotalLatencyMs,
-				ttftSumMs:      row.TtftSumMs,
-				ttftCount:      row.TtftCount,
-				outputTokens:   row.OutputTokens,
-				generationMs:   row.GenerationMs,
+			if row.RequestCount == 0 {
+				continue
+			}
+			ttftHist, _ := model.ParsePerfHistogramJSON(row.TtftHist)
+			latencyHist, _ := model.ParsePerfHistogramJSON(row.LatencyHist)
+			mergeBucket(row.RouteLineId, row.BucketTs, routeCounters{
+				counters: counters{
+					requestCount:   row.RequestCount,
+					successCount:   row.SuccessCount,
+					totalLatencyMs: row.TotalLatencyMs,
+					ttftSumMs:      row.TtftSumMs,
+					ttftCount:      row.TtftCount,
+					outputTokens:   row.OutputTokens,
+					generationMs:   row.GenerationMs,
+				},
+				histTtftSumMs:    row.HistTtftSumMs,
+				histLatencySumMs: row.HistLatencySumMs,
+				ttftHist:         ttftHist,
+				latencyHist:      latencyHist,
 			})
 		}
 
@@ -351,7 +449,7 @@ func QueryModelRoutes(modelName string, hours int, routeCatalog []RouteCatalogEn
 			if _, ok := routeIdSet[k.routeLineId]; !ok {
 				return true
 			}
-			snap := value.(*atomicBucket).snapshot()
+			snap := value.(*routeBucket).snapshot()
 			if snap.requestCount == 0 {
 				return true
 			}
@@ -386,27 +484,31 @@ func QueryModelRoutes(modelName string, hours int, routeCatalog []RouteCatalogEn
 			return timestamps[i] < timestamps[j]
 		})
 
-		total := counters{}
+		total := routeCounters{}
 		series := make([]BucketPoint, 0, len(timestamps))
 		for _, ts := range timestamps {
 			v := buckets[ts]
-			addCounters(&total, v)
-			pt := bucketPoint(ts, v)
+			addRouteCounters(&total, v)
+			pt := routeBucketPoint(ts, v)
 			pt.SuccessRate = roundTwoDecimals(pt.SuccessRate)
 			pt.AvgTps = roundTwoDecimals(pt.AvgTps)
 			series = append(series, pt)
 		}
 
 		results = append(results, ModelRouteResult{
-			RouteLineId:   routeIdStr,
-			RouteLineName: entry.RouteLineName,
-			IsDefault:     entry.IsDefault,
-			HasData:       total.requestCount > 0,
-			AvgTtftMs:     avg(total.ttftSumMs, total.ttftCount),
-			AvgLatencyMs:  avg(total.totalLatencyMs, total.requestCount),
-			SuccessRate:   roundTwoDecimals(successRate(total)),
-			AvgTps:        roundTwoDecimals(avgTps(total)),
-			Series:        series,
+			RouteLineId:        routeIdStr,
+			RouteLineName:      entry.RouteLineName,
+			IsDefault:          entry.IsDefault,
+			HasData:            total.requestCount > 0,
+			AvgTtftMs:          avg(total.ttftSumMs, total.ttftCount),
+			AvgLatencyMs:       avg(total.totalLatencyMs, total.requestCount),
+			SuccessRate:        roundTwoDecimals(successRate(total.counters)),
+			AvgTps:             roundTwoDecimals(avgTps(total.counters)),
+			Series:             series,
+			TtftPercentiles:    computePercentiles(total.ttftHist, total.histTtftSumMs),
+			LatencyPercentiles: computePercentiles(total.latencyHist, total.histLatencySumMs),
+			TtftHistogram:      buildHistogramDistribution(total.ttftHist),
+			LatencyHistogram:   buildHistogramDistribution(total.latencyHist),
 		})
 	}
 

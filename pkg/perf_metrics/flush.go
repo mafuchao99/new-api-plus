@@ -31,7 +31,7 @@ func flushCompletedBuckets() {
 			return true
 		}
 
-		bucket := value.(*atomicBucket)
+		bucket := value.(*scalarBucket)
 		drained := bucket.drain()
 		if drained.requestCount == 0 {
 			deleteOldEmptyBucket(k, key)
@@ -66,24 +66,28 @@ func flushCompletedBuckets() {
 			return true
 		}
 
-		bucket := value.(*atomicBucket)
+		bucket := value.(*routeBucket)
 		drained := bucket.drain()
-		if drained.requestCount == 0 {
+		if drained.requestCount == 0 && histogramTotal(drained.ttftHist) == 0 && histogramTotal(drained.latencyHist) == 0 {
 			deleteOldEmptyRouteBucket(k, key)
 			return true
 		}
 
 		err := model.UpsertRoutePerfMetric(&model.RoutePerfMetric{
-			RouteLineId:    k.routeLineId,
-			ModelName:      k.model,
-			BucketTs:       k.bucketTs,
-			RequestCount:   drained.requestCount,
-			SuccessCount:   drained.successCount,
-			TotalLatencyMs: drained.totalLatencyMs,
-			TtftSumMs:      drained.ttftSumMs,
-			TtftCount:      drained.ttftCount,
-			OutputTokens:   drained.outputTokens,
-			GenerationMs:   drained.generationMs,
+			RouteLineId:      k.routeLineId,
+			ModelName:        k.model,
+			BucketTs:         k.bucketTs,
+			RequestCount:     drained.requestCount,
+			SuccessCount:     drained.successCount,
+			TotalLatencyMs:   drained.totalLatencyMs,
+			TtftSumMs:        drained.ttftSumMs,
+			TtftCount:        drained.ttftCount,
+			OutputTokens:     drained.outputTokens,
+			GenerationMs:     drained.generationMs,
+			HistTtftSumMs:    drained.histTtftSumMs,
+			HistLatencySumMs: drained.histLatencySumMs,
+			TtftHist:         model.EncodePerfHistogramJSON(drained.ttftHist),
+			LatencyHist:      model.EncodePerfHistogramJSON(drained.latencyHist),
 		})
 		if err != nil {
 			bucket.addCounters(drained)

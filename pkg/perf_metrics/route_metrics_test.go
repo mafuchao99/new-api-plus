@@ -1,6 +1,7 @@
 package perfmetrics
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -266,4 +267,311 @@ func TestQueryModelRoutesReturnsPerRouteSeriesAndIdleRoutes(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, string(raw), "request_count")
 	assert.NotContains(t, string(raw), "success_count")
+	assert.NotContains(t, string(raw), `"count"`)
+	assert.NotContains(t, string(raw), "sample_count")
+}
+
+func TestHistogramQuantilesAndTailSkewPersistenceMerge(t *testing.T) {
+	setupRoutePerfTestDB(t)
+	now := time.Now().Unix()
+	prevBucket := bucketStart(now) - 3600
+
+	// Build two separate histogram flushes into the same DB bucket to verify additive merge.
+	var histA, histB [HistogramBucketCount]int64
+	// 80 fast requests in (2000, 3000]ms (bucket 3)
+	histA[histogramBucketIndex(2500)] = 80
+	// 10 medium requests in (5000, 8000]ms (bucket 5)
+	histB[histogramBucketIndex(6000)] = 10
+	// 10 tail requests in (45000, 60000]ms (bucket 11)
+	histB[histogramBucketIndex(55000)] = 10
+
+	require.NoError(t, model.UpsertRoutePerfMetric(&model.RoutePerfMetric{
+		RouteLineId:      10,
+		ModelName:        "gpt-6.3-astra",
+		BucketTs:         prevBucket,
+		RequestCount:     80,
+		SuccessCount:     80,
+		TotalLatencyMs:   80 * 4000,
+		TtftSumMs:        80 * 2500,
+		TtftCount:        80,
+		OutputTokens:     8000,
+		GenerationMs:     80 * 1500,
+		HistTtftSumMs:    80 * 2500,
+		HistLatencySumMs: 80 * 4000,
+		TtftHist:         model.EncodePerfHistogramJSON(histA),
+		LatencyHist:      model.EncodePerfHistogramJSON(histA),
+	}))
+	require.NoError(t, model.UpsertRoutePerfMetric(&model.RoutePerfMetric{
+		RouteLineId:      10,
+		ModelName:        "gpt-6.3-astra",
+		BucketTs:         prevBucket,
+		RequestCount:     20,
+		SuccessCount:     20,
+		TotalLatencyMs:   10*8000 + 10*60000,
+		TtftSumMs:        10*6000 + 10*55000,
+		TtftCount:        20,
+		OutputTokens:     2000,
+		GenerationMs:     20 * 2000,
+		HistTtftSumMs:    10*6000 + 10*55000,
+		HistLatencySumMs: 10*8000 + 10*60000,
+		TtftHist:         model.EncodePerfHistogramJSON(histB),
+		LatencyHist:      model.EncodePerfHistogramJSON(histB),
+	}))
+
+	// Failed requests in live bucket must NOT pollute success-only latency histograms or matched MeanMs.
+	Record(Sample{
+		Model:       "gpt-6.3-astra",
+		Group:       "default",
+		RouteLineId: 10,
+		LatencyMs:   180_000,
+		TtftMs:      150_000,
+		HasTtft:     true,
+		Success:     false,
+	})
+
+	catalog := []RouteCatalogEntry{
+		{
+			RouteLineId:   10,
+			RouteLineName: "Codex Enterprise",
+			Models:        []string{"gpt-6.3-astra"},
+		},
+	}
+
+	summary, err := QueryRouteSummaryAll(24, catalog)
+	require.NoError(t, err)
+	require.NotNil(t, summary.Summary.TtftPercentiles)
+	require.Len(t, summary.Routes, 1)
+	require.Len(t, summary.Routes[0].Models, 1)
+
+	modelPct := summary.Routes[0].Models[0].TtftPercentiles
+	require.NotNil(t, modelPct)
+	// P50 falls inside (2000, 3000]ms: 2000 + (50/80)*1000 = 2625ms
+	assert.Equal(t, int64(2625), modelPct.P50Ms)
+	// P90 falls at upper edge of (5000, 8000]ms: 8000ms
+	assert.Equal(t, int64(8000), modelPct.P90Ms)
+	// P99 falls inside (45000, 60000]ms: 45000 + (9/10)*15000 = 58500ms (failed 150s request excluded)
+	assert.Equal(t, int64(58500), modelPct.P99Ms)
+	// Matched MeanMs excludes the 150s failed request: (80*2500 + 10*6000 + 10*55000) / 100 = 8100ms
+	assert.Equal(t, int64(8100), modelPct.MeanMs)
+	assert.False(t, modelPct.P50Overflow)
+	assert.False(t, modelPct.P99Overflow)
+	assert.LessOrEqual(t, modelPct.P30Ms, modelPct.P50Ms)
+	assert.LessOrEqual(t, modelPct.P50Ms, modelPct.P90Ms)
+	assert.LessOrEqual(t, modelPct.P90Ms, modelPct.P95Ms)
+	assert.LessOrEqual(t, modelPct.P95Ms, modelPct.P99Ms)
+
+	// Detail endpoint exposes normalized histogram percentages (no raw counts).
+	detail, err := QueryModelRoutes("gpt-6.3-astra", 24, catalog)
+	require.NoError(t, err)
+	require.Len(t, detail.Routes, 1)
+	require.Len(t, detail.Routes[0].TtftHistogram, HistogramBucketCount)
+	assert.Equal(t, "≤0.5s", detail.Routes[0].TtftHistogram[0].Label)
+	assert.InDelta(t, 80.0, detail.Routes[0].TtftHistogram[histogramBucketIndex(2500)].SharePct, 0.1)
+	assert.InDelta(t, 10.0, detail.Routes[0].TtftHistogram[histogramBucketIndex(6000)].SharePct, 0.1)
+	assert.InDelta(t, 10.0, detail.Routes[0].TtftHistogram[histogramBucketIndex(55000)].SharePct, 0.1)
+	assert.InDelta(t, 100.0, detail.Routes[0].TtftHistogram[HistogramBucketCount-1].CumPct, 0.1)
+
+	rawSummary, err := common.Marshal(summary)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawSummary), "ttft_histogram")
+	assert.NotContains(t, string(rawSummary), `"count"`)
+
+	rawDetail, err := common.Marshal(detail)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawDetail), `"count"`)
+	assert.NotContains(t, string(rawDetail), "request_count")
+	assert.NotContains(t, string(rawDetail), "success_count")
+}
+
+func TestHistogramEdgeCasesOverflowZeroMsAndSmallSampleSuppression(t *testing.T) {
+	setupRoutePerfTestDB(t)
+
+	// 1. Sub-millisecond (0ms) successful latency is recorded in the first bucket (≤0.5s).
+	b := &routeBucket{}
+	b.add(Sample{Model: "fast", RouteLineId: 1, LatencyMs: 0, TtftMs: 0, HasTtft: true, Success: true})
+	snap := b.snapshot()
+	assert.Equal(t, int64(1), snap.latencyHist[0])
+	assert.Equal(t, int64(1), snap.ttftHist[0])
+
+	// 2. Small-sample histogram distribution (< minHistogramDistributionSamples) is suppressed
+	// while percentiles remain available.
+	assert.Nil(t, buildHistogramDistribution(snap.latencyHist))
+	pct := computePercentiles(snap.latencyHist, snap.histLatencySumMs)
+	require.NotNil(t, pct)
+	assert.Equal(t, int64(250), pct.P50Ms) // 50% into [0, 500]ms
+
+	// 3. Unbounded tail (>120s) sets overflow flags and caps value at 120000ms.
+	var tailBuckets [HistogramBucketCount]int64
+	tailBuckets[histogramBucketIndex(300_000)] = 15
+	tailPct := computePercentiles(tailBuckets, 15*300_000)
+	require.NotNil(t, tailPct)
+	assert.Equal(t, int64(120_000), tailPct.P50Ms)
+	assert.True(t, tailPct.P50Overflow)
+	assert.True(t, tailPct.P90Overflow)
+	assert.True(t, tailPct.P99Overflow)
+	assert.Equal(t, int64(300_000), tailPct.MeanMs)
+
+	dist := buildHistogramDistribution(tailBuckets)
+	require.Len(t, dist, HistogramBucketCount)
+	assert.InDelta(t, 100.0, dist[HistogramBucketCount-1].SharePct, 0.1)
+}
+
+func TestFlushCompletedBucketsPersistsHistogramAtomically(t *testing.T) {
+	setupRoutePerfTestDB(t)
+	completedBucketTs := bucketStart(time.Now().Unix()) - 3600
+
+	key := routeBucketKey{
+		routeLineId: 7,
+		model:       "claude-sonnet-4-5",
+		bucketTs:    completedBucketTs,
+	}
+	bucket := &routeBucket{}
+	for i := 0; i < 6; i++ {
+		bucket.add(Sample{
+			Model:       "claude-sonnet-4-5",
+			RouteLineId: 7,
+			LatencyMs:   12_000,
+			TtftMs:      1_500,
+			HasTtft:     true,
+			Success:     true,
+		})
+	}
+	for i := 0; i < 4; i++ {
+		bucket.add(Sample{
+			Model:       "claude-sonnet-4-5",
+			RouteLineId: 7,
+			LatencyMs:   25_000,
+			TtftMs:      4_000,
+			HasTtft:     true,
+			Success:     true,
+		})
+	}
+	hotRouteBuckets.Store(key, bucket)
+
+	flushCompletedBuckets()
+
+	// Second flush on the same bucket must accumulate rather than overwrite or drop.
+	bucket.add(Sample{
+		Model:       "claude-sonnet-4-5",
+		RouteLineId: 7,
+		LatencyMs:   25_000,
+		TtftMs:      4_000,
+		HasTtft:     true,
+		Success:     true,
+	})
+	flushCompletedBuckets()
+
+	rows, err := model.GetRoutePerfMetricsForModel("claude-sonnet-4-5", []int{7}, completedBucketTs-60, completedBucketTs+60)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, int64(11), rows[0].RequestCount)
+	assert.Equal(t, int64(6*1_500+5*4_000), rows[0].HistTtftSumMs)
+	assert.Equal(t, int64(6*12_000+5*25_000), rows[0].HistLatencySumMs)
+	ttftHist, ok := model.ParsePerfHistogramJSON(rows[0].TtftHist)
+	require.True(t, ok)
+	assert.Equal(t, int64(6), ttftHist[histogramBucketIndex(1_500)])
+	assert.Equal(t, int64(5), ttftHist[histogramBucketIndex(4_000)])
+	latHist, ok := model.ParsePerfHistogramJSON(rows[0].LatencyHist)
+	require.True(t, ok)
+	assert.Equal(t, int64(6), latHist[histogramBucketIndex(12_000)])
+	assert.Equal(t, int64(5), latHist[histogramBucketIndex(25_000)])
+}
+
+func TestConcurrentRecordAndFlushPreservesAllHistogramSamples(t *testing.T) {
+	setupRoutePerfTestDB(t)
+	completedBucketTs := bucketStart(time.Now().Unix()) - 3600
+
+	key := routeBucketKey{
+		routeLineId: 9,
+		model:       "gpt-6-concurrent",
+		bucketTs:    completedBucketTs,
+	}
+	bucket := &routeBucket{}
+	hotRouteBuckets.Store(key, bucket)
+
+	const workers = 8
+	const perWorker = 100
+	var writersWg sync.WaitGroup
+	var flusherWg sync.WaitGroup
+	writersWg.Add(workers)
+	flusherWg.Add(1)
+
+	done := make(chan struct{})
+	// Concurrent writers recording into the same completed bucket
+	for w := 0; w < workers; w++ {
+		go func(workerID int) {
+			defer writersWg.Done()
+			for i := 0; i < perWorker; i++ {
+				bucket.add(Sample{
+					Model:       "gpt-6-concurrent",
+					RouteLineId: 9,
+					LatencyMs:   int64(1500 + (workerID%4)*500),
+					TtftMs:      int64(400 + (workerID%3)*300),
+					HasTtft:     true,
+					Success:     true,
+				})
+			}
+		}(w)
+	}
+	// Concurrent flusher repeatedly draining while writers are active
+	go func() {
+		defer flusherWg.Done()
+		for {
+			flushCompletedBuckets()
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
+	}()
+
+	writersWg.Wait()
+	close(done)
+	flusherWg.Wait()
+	flushCompletedBuckets()
+
+	rows, err := model.GetRoutePerfMetricsForModel("gpt-6-concurrent", []int{9}, completedBucketTs-60, completedBucketTs+60)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+
+	expectedTotal := int64(workers * perWorker)
+	assert.Equal(t, expectedTotal, rows[0].RequestCount)
+	assert.Equal(t, expectedTotal, rows[0].SuccessCount)
+
+	ttftHist, ok := model.ParsePerfHistogramJSON(rows[0].TtftHist)
+	require.True(t, ok)
+	assert.Equal(t, expectedTotal, histogramTotal(ttftHist))
+
+	latHist, ok := model.ParsePerfHistogramJSON(rows[0].LatencyHist)
+	require.True(t, ok)
+	assert.Equal(t, expectedTotal, histogramTotal(latHist))
+}
+
+func TestRecordHotPathExistingKeyZeroAllocs(t *testing.T) {
+	setupRoutePerfTestDB(t)
+	origRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		common.RedisEnabled = origRedis
+	})
+
+	sample := Sample{
+		Model:        "gpt-6-hotpath",
+		Group:        "default",
+		RouteLineId:  12,
+		LatencyMs:    3200,
+		TtftMs:       1100,
+		HasTtft:      true,
+		Success:      true,
+		OutputTokens: 128,
+		GenerationMs: 2100,
+	}
+	// Warm up both scalar and route buckets for the current time window.
+	Record(sample)
+
+	allocs := testing.AllocsPerRun(200, func() {
+		Record(sample)
+	})
+	assert.Equal(t, float64(0), allocs, "steady-state Record on existing bucket keys should allocate 0 objects")
 }

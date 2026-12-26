@@ -200,6 +200,10 @@ export function buildTimelineSlots(
       }
     }
 
+    // Percentiles are non-additive across multiple time buckets; only expose
+    // slot-level percentiles when a timeline slot maps 1:1 to a backend bucket.
+    const singlePoint = points.length === 1 ? points[0] : null
+
     slots.push({
       key: `slot-${slotTs}`,
       label,
@@ -209,6 +213,8 @@ export function buildTimelineSlots(
       avgLatencyMs:
         latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0,
       avgTps: tpsCount > 0 ? Number((tpsSum / tpsCount).toFixed(1)) : 0,
+      ttftPercentiles: singlePoint?.ttft_percentiles,
+      latencyPercentiles: singlePoint?.latency_percentiles,
     })
   }
 

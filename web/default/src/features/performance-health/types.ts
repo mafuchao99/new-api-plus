@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { LatencyPercentiles } from '@/features/performance-metrics/types'
+
 export type TimeWindow = '6h' | '24h' | '3d' | '7d'
 
 export const TIME_WINDOW_HOURS: Record<TimeWindow, number> = {
@@ -24,6 +26,8 @@ export const TIME_WINDOW_HOURS: Record<TimeWindow, number> = {
   '3d': 72,
   '7d': 168,
 }
+
+export type LatencyStatMode = 'p50' | 'p90' | 'p99' | 'avg'
 
 export type HealthTier = 'healthy' | 'degraded' | 'down' | 'idle'
 
@@ -47,4 +51,6 @@ export type TimelineSlot = {
   avgTtftMs: number
   avgLatencyMs: number
   avgTps: number
+  ttftPercentiles?: LatencyPercentiles
+  latencyPercentiles?: LatencyPercentiles
 }

@@ -25,6 +25,7 @@ import {
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
+import { Badge } from '@/components/ui/badge'
 import {
   formatLatency,
   formatThroughput,
@@ -39,10 +40,17 @@ import type {
 import { cn } from '@/lib/utils'
 
 import { getHealthTier, getHealthTierDotClass } from '../lib/health-status'
+import {
+  formatPercentileValue,
+  getLatencyStatLabelKey,
+  resolveLatencyValue,
+} from '../lib/percentiles'
+import type { LatencyStatMode } from '../types'
 
 type KpiSummaryStripProps = {
   overview: RoutePerfOverviewSummary | null
   routes: RoutePerfSummary[]
+  statMode: LatencyStatMode
   onSelectRoute: (routeId: string) => void
   onFocusIssues: () => void
 }
@@ -85,6 +93,31 @@ export function KpiSummaryStrip(props: KpiSummaryStripProps) {
   const avgLatencyMs = hasOverviewData
     ? (props.overview?.avg_latency_ms ?? 0)
     : 0
+  const ttftPercentiles = hasOverviewData
+    ? props.overview?.ttft_percentiles
+    : undefined
+  const latencyPercentiles = hasOverviewData
+    ? props.overview?.latency_percentiles
+    : undefined
+  const displayTtft = resolveLatencyValue(
+    avgTtftMs,
+    ttftPercentiles,
+    props.statMode
+  )
+  const displayLatency = resolveLatencyValue(
+    avgLatencyMs,
+    latencyPercentiles,
+    props.statMode
+  )
+  const statTag = t(getLatencyStatLabelKey(props.statMode))
+  const matchedTtftMeanMs = ttftPercentiles?.mean_ms ?? 0
+  const tailLiftMs =
+    ttftPercentiles &&
+    !ttftPercentiles.p50_overflow &&
+    ttftPercentiles.p50_ms > 0 &&
+    matchedTtftMeanMs > 0
+      ? Math.max(0, matchedTtftMeanMs - ttftPercentiles.p50_ms)
+      : 0
   const avgTps = hasOverviewData ? (props.overview?.avg_tps ?? 0) : 0
   const hasAlerts = attentionRoutes.length > 0 || issueModels > 0
 
@@ -163,20 +196,78 @@ export function KpiSummaryStrip(props: KpiSummaryStripProps) {
           </button>
 
           <div className='px-4 py-3.5'>
-            <div className='text-muted-foreground flex items-center gap-1.5 text-xs font-medium'>
-              <Timer className='size-3.5 shrink-0' aria-hidden='true' />
-              <span>{t('Avg TTFT / Latency')}</span>
+            <div className='text-muted-foreground flex items-center justify-between gap-1.5 text-xs font-medium'>
+              <span className='flex items-center gap-1.5'>
+                <Timer className='size-3.5 shrink-0' aria-hidden='true' />
+                <span>{t('TTFT / End-to-End Latency')}</span>
+              </span>
+              <Badge
+                variant='secondary'
+                className='h-4 px-1.5 font-mono text-[10px]'
+              >
+                {statTag}
+              </Badge>
             </div>
             <div className='mt-1.5 flex items-baseline gap-2'>
               <span className='font-mono text-2xl font-semibold tracking-tight tabular-nums'>
-                {formatLatency(avgTtftMs)}
+                {formatPercentileValue(displayTtft.ms, displayTtft.overflow)}
               </span>
               <span className='text-muted-foreground font-mono text-xs tabular-nums'>
-                / {formatLatency(avgLatencyMs)}
+                /{' '}
+                {formatPercentileValue(
+                  displayLatency.ms,
+                  displayLatency.overflow
+                )}
               </span>
             </div>
-            <div className='text-muted-foreground mt-1 truncate text-xs'>
-              {t('Weighted first token & end-to-end latency')}
+            <div className='text-muted-foreground mt-1 truncate font-mono text-[11px] tabular-nums'>
+              {!ttftPercentiles && (
+                <span>
+                  {props.statMode !== 'avg' && avgTtftMs > 0
+                    ? `${t('Avg')} ${formatLatency(avgTtftMs)} / ${formatLatency(avgLatencyMs)}`
+                    : t('Weighted first token & end-to-end latency')}
+                </span>
+              )}
+              {ttftPercentiles &&
+                props.statMode === 'avg' &&
+                tailLiftMs >= 1_000 && (
+                  <>
+                    <span className='text-amber-600 dark:text-amber-400'>
+                      {t('Tail lift +{{delta}}', {
+                        delta: formatLatency(tailLiftMs),
+                      })}
+                    </span>
+                    <span>
+                      {' '}
+                      · P50{' '}
+                      {formatPercentileValue(
+                        ttftPercentiles.p50_ms,
+                        ttftPercentiles.p50_overflow
+                      )}{' '}
+                      · P99{' '}
+                      {formatPercentileValue(
+                        ttftPercentiles.p99_ms,
+                        ttftPercentiles.p99_overflow
+                      )}
+                    </span>
+                  </>
+                )}
+              {ttftPercentiles &&
+                !(props.statMode === 'avg' && tailLiftMs >= 1_000) && (
+                  <span>
+                    P50{' '}
+                    {formatPercentileValue(
+                      ttftPercentiles.p50_ms,
+                      ttftPercentiles.p50_overflow
+                    )}{' '}
+                    · P90{' '}
+                    {formatPercentileValue(
+                      ttftPercentiles.p90_ms,
+                      ttftPercentiles.p90_overflow
+                    )}{' '}
+                    · {t('Avg')} {formatLatency(avgTtftMs)}
+                  </span>
+                )}
             </div>
           </div>
 

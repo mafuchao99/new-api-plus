@@ -35,8 +35,10 @@ import { ModelHealthTable } from './components/model-health-table'
 import { RouteAvailabilityStrip } from './components/route-availability-strip'
 import { RouteNavigatorRail } from './components/route-navigator-rail'
 import { getHealthTier } from './lib/health-status'
+import { getLatencyStatLabelKey } from './lib/percentiles'
 import {
   TIME_WINDOW_HOURS,
+  type LatencyStatMode,
   type ModelHealthFilter,
   type ModelSortMode,
   type RouteFilterStatus,
@@ -45,6 +47,7 @@ import {
 } from './types'
 
 const TIME_WINDOWS: TimeWindow[] = ['6h', '24h', '3d', '7d']
+const LATENCY_STAT_MODES: LatencyStatMode[] = ['p50', 'p90', 'p99', 'avg']
 const KPI_SKELETON_KEYS = ['kpi-1', 'kpi-2', 'kpi-3', 'kpi-4']
 const ROW_SKELETON_KEYS = ['row-1', 'row-2', 'row-3', 'row-4', 'row-5', 'row-6']
 
@@ -82,6 +85,7 @@ function PerformanceHealthSkeleton() {
 export function PerformanceHealthPage() {
   const { t } = useTranslation()
   const [windowRange, setWindowRange] = useState<TimeWindow>('24h')
+  const [statMode, setStatMode] = useState<LatencyStatMode>('p50')
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null)
   const [routeSearch, setRouteSearch] = useState('')
   const [routeStatusFilter, setRouteStatusFilter] =
@@ -175,6 +179,27 @@ export function PerformanceHealthPage() {
       </SectionPageLayout.Title>
 
       <SectionPageLayout.Actions>
+        <div
+          className='bg-muted/60 inline-flex items-center rounded-lg border p-0.5 text-xs'
+          role='group'
+          aria-label={t('Latency metric mode')}
+        >
+          {LATENCY_STAT_MODES.map((mode) => (
+            <button
+              key={mode}
+              type='button'
+              onClick={() => setStatMode(mode)}
+              className={cn(
+                'rounded-md px-2.5 py-1 font-mono text-xs font-medium transition-colors',
+                statMode === mode
+                  ? 'bg-background text-foreground shadow-2xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              {t(getLatencyStatLabelKey(mode))}
+            </button>
+          ))}
+        </div>
         <div className='bg-muted/60 inline-flex items-center rounded-lg border p-0.5 text-xs'>
           {TIME_WINDOWS.map((item) => (
             <button
@@ -240,6 +265,7 @@ export function PerformanceHealthPage() {
               <KpiSummaryStrip
                 overview={overview}
                 routes={routes}
+                statMode={statMode}
                 onSelectRoute={(routeId) => handleSelectRoute(routeId)}
                 onFocusIssues={handleFocusIssues}
               />
@@ -268,12 +294,14 @@ export function PerformanceHealthPage() {
                     overview={overview}
                     totalModelsCount={allModels.length}
                     window={windowRange}
+                    statMode={statMode}
                   />
 
                   <ModelHealthTable
                     key={selectedRouteId ?? 'all-routes'}
                     models={visibleModels}
                     showRouteColumn={selectedRoute === null}
+                    statMode={statMode}
                     healthFilter={modelHealthFilter}
                     sortMode={modelSortMode}
                     onHealthFilterChange={setModelHealthFilter}
@@ -291,6 +319,7 @@ export function PerformanceHealthPage() {
           model={activeModel}
           allRoutes={routes}
           window={windowRange}
+          statMode={statMode}
           onOpenChange={(open) => {
             if (!open) setActiveModelKey(null)
           }}

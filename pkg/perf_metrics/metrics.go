@@ -80,8 +80,11 @@ func Record(sample Sample) {
 		group:    sample.Group,
 		bucketTs: nowBucketTs,
 	}
-	actual, _ := hotBuckets.LoadOrStore(key, &atomicBucket{})
-	actual.(*atomicBucket).add(sample)
+	actual, ok := hotBuckets.Load(key)
+	if !ok {
+		actual, _ = hotBuckets.LoadOrStore(key, &scalarBucket{})
+	}
+	actual.(*scalarBucket).add(sample)
 	recordRedis(key, sample)
 
 	routeKey := routeBucketKey{
@@ -89,8 +92,11 @@ func Record(sample Sample) {
 		model:       sample.Model,
 		bucketTs:    nowBucketTs,
 	}
-	routeActual, _ := hotRouteBuckets.LoadOrStore(routeKey, &atomicBucket{})
-	routeActual.(*atomicBucket).add(sample)
+	routeActual, ok := hotRouteBuckets.Load(routeKey)
+	if !ok {
+		routeActual, _ = hotRouteBuckets.LoadOrStore(routeKey, &routeBucket{})
+	}
+	routeActual.(*routeBucket).add(sample)
 }
 
 func Query(params QueryParams) (QueryResult, error) {
@@ -132,7 +138,7 @@ func Query(params QueryParams) (QueryResult, error) {
 		if params.Group != "" && k.group != params.Group {
 			return true
 		}
-		mergeCounters(merged, k, value.(*atomicBucket).snapshot())
+		mergeCounters(merged, k, value.(*scalarBucket).snapshot())
 		return true
 	})
 
@@ -179,7 +185,7 @@ func QuerySummaryAll(hours int, groups []string) (SummaryAllResult, error) {
 				return true
 			}
 		}
-		snap := value.(*atomicBucket).snapshot()
+		snap := value.(*scalarBucket).snapshot()
 		if snap.requestCount == 0 {
 			return true
 		}

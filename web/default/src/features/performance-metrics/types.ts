@@ -16,12 +16,35 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+export type LatencyPercentiles = {
+  p30_ms: number
+  p50_ms: number
+  p90_ms: number
+  p95_ms: number
+  p99_ms: number
+  mean_ms?: number
+  p30_overflow?: boolean
+  p50_overflow?: boolean
+  p90_overflow?: boolean
+  p95_overflow?: boolean
+  p99_overflow?: boolean
+}
+
+export type LatencyHistogramBucket = {
+  label: string
+  max_ms: number
+  share_pct: number
+  cum_pct: number
+}
+
 export type PerformanceSeriesPoint = {
   ts: number
   avg_ttft_ms: number
   avg_latency_ms: number
   success_rate: number
   avg_tps: number
+  ttft_percentiles?: LatencyPercentiles
+  latency_percentiles?: LatencyPercentiles
 }
 
 export type PerformanceGroup = {
@@ -70,6 +93,8 @@ export type RoutePerfModelSummary = {
   avg_latency_ms: number
   avg_tps: number
   recent_success_rates: number[]
+  ttft_percentiles?: LatencyPercentiles
+  latency_percentiles?: LatencyPercentiles
 }
 
 export type RoutePerfSummary = {
@@ -84,6 +109,8 @@ export type RoutePerfSummary = {
   recent_success_rates: number[]
   series: PerformanceSeriesPoint[]
   models: RoutePerfModelSummary[]
+  ttft_percentiles?: LatencyPercentiles
+  latency_percentiles?: LatencyPercentiles
 }
 
 export type RoutePerfOverviewSummary = {
@@ -93,6 +120,8 @@ export type RoutePerfOverviewSummary = {
   avg_latency_ms: number
   avg_tps: number
   series: PerformanceSeriesPoint[]
+  ttft_percentiles?: LatencyPercentiles
+  latency_percentiles?: LatencyPercentiles
 }
 
 export type RoutePerfSummaryData = {
@@ -114,6 +143,10 @@ export type RouteModelPerfLine = {
   success_rate: number
   avg_tps: number
   series: PerformanceSeriesPoint[]
+  ttft_percentiles?: LatencyPercentiles
+  latency_percentiles?: LatencyPercentiles
+  ttft_histogram?: LatencyHistogramBucket[]
+  latency_histogram?: LatencyHistogramBucket[]
 }
 
 export type ModelRoutePerfData = {
