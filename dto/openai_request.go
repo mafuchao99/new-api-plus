@@ -8,6 +8,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/samber/lo"
+	"github.com/tidwall/gjson"
 
 	"github.com/gin-gonic/gin"
 )
@@ -562,6 +563,11 @@ func (m *Message) ParseContent() []MediaContent {
 		return contentList
 	}
 
+	if mediaContent, ok := m.Content.([]MediaContent); ok {
+		m.parsedContent = mediaContent
+		return mediaContent
+	}
+
 	// 尝试解析为数组
 	//var arrayContent []map[string]interface{}
 
@@ -1016,6 +1022,35 @@ func (r *OpenAIResponsesRequest) RemoveImageGenerationTool() error {
 }
 
 func RemoveImageGenerationToolFromResponsesJSON(data []byte) ([]byte, bool, error) {
+	// Fast path: validate with stdlib json.Valid (matching encoding/json depth limits)
+	// and scan top-level keys in a single pass with a zero-copy read-only view so
+	// multi-megabyte payloads avoid allocating a 17MB string or map[string]json.RawMessage.
+	var prefilteredTools json.RawMessage
+	hasPrefiltered := false
+	if common.ValidJSON(data) {
+		parsed := gjson.Parse(common.ByteSliceToString(data))
+		if parsed.IsObject() {
+			var lastToolsRaw string
+			hasTools := false
+			parsed.ForEach(func(key, value gjson.Result) bool {
+				if key.String() == "tools" {
+					lastToolsRaw = value.Raw
+					hasTools = true
+				}
+				return true
+			})
+			if !hasTools {
+				return data, false, nil
+			}
+			filtered, changed := RemoveImageGenerationToolFromResponsesTools(json.RawMessage([]byte(lastToolsRaw)))
+			if !changed {
+				return data, false, nil
+			}
+			prefilteredTools = filtered
+			hasPrefiltered = true
+		}
+	}
+
 	var payload map[string]json.RawMessage
 	if err := common.Unmarshal(data, &payload); err != nil {
 		return nil, false, err
@@ -1025,9 +1060,15 @@ func RemoveImageGenerationToolFromResponsesJSON(data []byte) ([]byte, bool, erro
 		return data, false, nil
 	}
 
-	filteredTools, changed := RemoveImageGenerationToolFromResponsesTools(tools)
-	if !changed {
-		return data, false, nil
+	var filteredTools json.RawMessage
+	if hasPrefiltered {
+		filteredTools = prefilteredTools
+	} else {
+		var changed bool
+		filteredTools, changed = RemoveImageGenerationToolFromResponsesTools(tools)
+		if !changed {
+			return data, false, nil
+		}
 	}
 	if err := validateFilteredToolChoice(payload["tool_choice"], filteredTools); err != nil {
 		return nil, false, err

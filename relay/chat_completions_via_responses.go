@@ -213,17 +213,21 @@ func finalizeOpenAIOverride(data []byte, info *relaycommon.RelayInfo, responses 
 	if err := common.Unmarshal(data, &payload); err != nil {
 		return nil, invalidOverride(err)
 	}
-	var model string
-	if err := common.Unmarshal(payload["model"], &model); err != nil || strings.TrimSpace(model) == "" {
+	var origModel string
+	if err := common.Unmarshal(payload["model"], &origModel); err != nil || strings.TrimSpace(origModel) == "" {
 		return nil, invalidOverride(fmt.Errorf("model after param override must be a non-empty string"))
 	}
-	model = strings.TrimSpace(model)
+	model := strings.TrimSpace(origModel)
 	gpt6 := dto.IsOpenAIGPT6Model(model) && (responses || info == nil || info.ChannelMeta == nil || info.ChannelType != constant.ChannelTypeOpenRouter)
 	var suffix string
 	if gpt6 {
 		suffix, model = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(model)
 	}
-	payload["model"], _ = common.Marshal(model)
+	mutated := false
+	if model != origModel {
+		payload["model"], _ = common.Marshal(model)
+		mutated = true
+	}
 	var effort, logEffort string
 	if responses {
 		var r *dto.Reasoning
@@ -242,6 +246,7 @@ func finalizeOpenAIOverride(data []byte, info *relaycommon.RelayInfo, responses 
 			r.Effort = suffix
 			fields["effort"], _ = common.Marshal(suffix)
 			payload["reasoning"], _ = common.Marshal(fields)
+			mutated = true
 		}
 		if gpt6 && r != nil {
 			if err := dto.ValidateGPT6ReasoningEffort(model, r.Effort); err != nil {
@@ -261,6 +266,7 @@ func finalizeOpenAIOverride(data []byte, info *relaycommon.RelayInfo, responses 
 		if effort == "" && suffix != "" {
 			effort = suffix
 			payload["reasoning_effort"], _ = common.Marshal(effort)
+			mutated = true
 		}
 		logEffort = effort
 	}
@@ -270,20 +276,30 @@ func finalizeOpenAIOverride(data []byte, info *relaycommon.RelayInfo, responses 
 		}
 		if !strings.EqualFold(effort, "none") {
 			for _, key := range []string{"temperature", "top_p", "logprobs", "top_logprobs"} {
-				delete(payload, key)
+				if _, exists := payload[key]; exists {
+					delete(payload, key)
+					mutated = true
+				}
 			}
 			if inc, ok := payload["include"]; responses && ok {
-				if cleaned := dto.StripGPT6ResponsesLogprobsInclude(inc); len(cleaned) > 0 {
-					payload["include"] = cleaned
-				} else {
-					delete(payload, "include")
+				cleaned := dto.StripGPT6ResponsesLogprobsInclude(inc)
+				if !bytes.Equal(cleaned, inc) {
+					if len(cleaned) > 0 {
+						payload["include"] = cleaned
+					} else {
+						delete(payload, "include")
+					}
+					mutated = true
 				}
 			}
 		}
 	}
-	data, err := common.Marshal(payload)
-	if err != nil {
-		return nil, invalidOverride(err)
+	if mutated {
+		var err error
+		data, err = common.Marshal(payload)
+		if err != nil {
+			return nil, invalidOverride(err)
+		}
 	}
 	if info != nil {
 		info.ReasoningEffort = logEffort

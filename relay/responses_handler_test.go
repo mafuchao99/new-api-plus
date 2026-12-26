@@ -1,10 +1,13 @@
 package relay
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
@@ -186,4 +189,194 @@ func TestChatViaResponsesInitializesAndTracksBuiltInSearchCalls(t *testing.T) {
 			assert.Equal(t, tc.wantFileSearch, getCount(info, dto.BuildInToolFileSearch))
 		})
 	}
+}
+
+func TestStripDisabledResponsesStructFieldsMatchesRemoveDisabledFields(t *testing.T) {
+	baseReq := func() dto.OpenAIResponsesRequest {
+		streamTrue := true
+		return dto.OpenAIResponsesRequest{
+			Model:            "gpt-6.3-astra",
+			Input:            json.RawMessage(`[{"role":"user","content":"hi"}]`),
+			ServiceTier:      "priority",
+			Store:            json.RawMessage(`false`),
+			SafetyIdentifier: json.RawMessage(`"user-1"`),
+			Stream:           &streamTrue,
+			StreamOptions: &dto.StreamOptions{
+				IncludeUsage:       true,
+				IncludeObfuscation: true,
+			},
+		}
+	}
+
+	cases := []struct {
+		name     string
+		settings dto.ChannelOtherSettings
+		mut      func(*dto.OpenAIResponsesRequest)
+	}{
+		{
+			name:     "default settings strip service_tier safety_identifier include_obfuscation",
+			settings: dto.ChannelOtherSettings{},
+		},
+		{
+			name:     "disable store removes store",
+			settings: dto.ChannelOtherSettings{DisableStore: true},
+		},
+		{
+			name: "allow all keeps all fields",
+			settings: dto.ChannelOtherSettings{
+				AllowServiceTier:        true,
+				AllowSafetyIdentifier:   true,
+				AllowIncludeObfuscation: true,
+			},
+		},
+		{
+			name:     "stream_options removed when only include_obfuscation was set",
+			settings: dto.ChannelOtherSettings{},
+			mut: func(r *dto.OpenAIResponsesRequest) {
+				r.StreamOptions = &dto.StreamOptions{IncludeObfuscation: true}
+			},
+		},
+		{
+			name:     "empty stream_options removed when other disabled field triggers filtering",
+			settings: dto.ChannelOtherSettings{},
+			mut: func(r *dto.OpenAIResponsesRequest) {
+				r.StreamOptions = &dto.StreamOptions{}
+			},
+		},
+		{
+			name:     "empty stream_options preserved when no disabled field is present",
+			settings: dto.ChannelOtherSettings{},
+			mut: func(r *dto.OpenAIResponsesRequest) {
+				r.ServiceTier = ""
+				r.SafetyIdentifier = nil
+				r.StreamOptions = &dto.StreamOptions{}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := baseReq()
+			if tc.mut != nil {
+				tc.mut(&req)
+			}
+
+			rawBefore, err := common.Marshal(req)
+			require.NoError(t, err)
+			wantJSON, err := relaycommon.RemoveDisabledFields(rawBefore, tc.settings, false)
+			require.NoError(t, err)
+
+			stripped, ok := stripDisabledResponsesStructFields(req, tc.settings)
+			require.True(t, ok)
+			gotJSON, err := common.Marshal(stripped)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(wantJSON), string(gotJSON))
+
+			// Pointer form must not mutate original StreamOptions pointer.
+			origPtr := baseReq()
+			if tc.mut != nil {
+				tc.mut(&origPtr)
+			}
+			origSO := origPtr.StreamOptions
+			strippedPtr, ok := stripDisabledResponsesStructFields(&origPtr, tc.settings)
+			require.True(t, ok)
+			gotPtrJSON, err := common.Marshal(strippedPtr)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(wantJSON), string(gotPtrJSON))
+			if origSO != nil && !tc.settings.AllowIncludeObfuscation && (tc.mut == nil) {
+				assert.True(t, origSO.IncludeObfuscation, "original StreamOptions must not be mutated")
+			}
+		})
+	}
+}
+
+func TestPrepareResponsesRequestEmptyStreamOptionsKeepOriginAndPassThroughContentLength(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// 1. Empty stream_options without any disabled fields must be preserved so
+	// ParamOverride keep_origin:true skips overwriting stream_options.
+	rawEmptySO := []byte(`{"model":"gpt-6.3-astra","input":"hi","stream_options":{}}`)
+	var req dto.OpenAIResponsesRequest
+	require.NoError(t, common.Unmarshal(rawEmptySO, &req))
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(rawEmptySO))
+	defer common.CleanupBodyStorage(c)
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-6.3-astra")
+	common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{
+		"operations": []any{
+			map[string]any{
+				"mode":        "set",
+				"path":        "stream_options",
+				"value":       map[string]any{"include_usage": true},
+				"keep_origin": true,
+			},
+		},
+	})
+
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gpt-6.3-astra",
+		RelayMode:       relayconstant.RelayModeResponses,
+		RelayFormat:     types.RelayFormatOpenAIResponses,
+	}
+
+	_, body, closer, apiErr := PrepareResponsesRequest(c, info, &req)
+	require.Nil(t, apiErr)
+	if closer != nil {
+		defer closer.Close()
+	}
+	var outBytes []byte
+	buf := make([]byte, 512)
+	for {
+		n, rerr := body.Read(buf)
+		outBytes = append(outBytes, buf[:n]...)
+		if rerr != nil {
+			break
+		}
+	}
+	assert.JSONEq(t, string(rawEmptySO), string(outBytes))
+
+	// 2. Switching the same RelayInfo on retry from a normal channel (smaller filtered body)
+	// to a PassThrough channel must update UpstreamRequestBodySize to the raw storage size.
+	rawRetry := []byte(`{"model":"gpt-6.3-astra","input":"hi","service_tier":"priority"}`)
+	var retryReq dto.OpenAIResponsesRequest
+	require.NoError(t, common.Unmarshal(rawRetry, &retryReq))
+	w2 := httptest.NewRecorder()
+	cRetry, _ := gin.CreateTestContext(w2)
+	cRetry.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(rawRetry))
+	defer common.CleanupBodyStorage(cRetry)
+	common.SetContextKey(cRetry, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(cRetry, constant.ContextKeyOriginalModel, "gpt-6.3-astra")
+
+	retryInfo := &relaycommon.RelayInfo{
+		OriginModelName: "gpt-6.3-astra",
+		RelayMode:       relayconstant.RelayModeResponses,
+		RelayFormat:     types.RelayFormatOpenAIResponses,
+	}
+	_, _, c1, apiErr := PrepareResponsesRequest(cRetry, retryInfo, &retryReq)
+	require.Nil(t, apiErr)
+	if c1 != nil {
+		_ = c1.Close()
+	}
+	assert.Less(t, retryInfo.UpstreamRequestBodySize, int64(len(rawRetry)))
+
+	// Simulate failover to a PassThrough channel reusing retryInfo.
+	common.SetContextKey(cRetry, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+	_, ptBody, c2, apiErr := PrepareResponsesRequest(cRetry, retryInfo, &retryReq)
+	require.Nil(t, apiErr)
+	if c2 != nil {
+		_ = c2.Close()
+	}
+	assert.Equal(t, int64(len(rawRetry)), retryInfo.UpstreamRequestBodySize)
+	var ptOut []byte
+	for {
+		n, rerr := ptBody.Read(buf)
+		ptOut = append(ptOut, buf[:n]...)
+		if rerr != nil {
+			break
+		}
+	}
+	assert.Equal(t, rawRetry, ptOut)
 }

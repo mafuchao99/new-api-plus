@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -181,4 +182,63 @@ func TestResponsesRejectsFilteredToolChoice(t *testing.T) {
 	require.NoError(t, req.RemoveImageGenerationTool())
 	require.JSONEq(t, `[{"type":"custom","name":"exec"}]`, string(req.Tools))
 	require.Equal(t, `"required"`, string(req.ToolChoice))
+}
+
+func TestRemoveImageGenerationToolFromResponsesJSONEdgeCases(t *testing.T) {
+	// Fast path: no tools field returns original slice unchanged.
+	noTools := []byte(`{"model":"gpt-6.3-astra","input":"hello"}`)
+	out, changed, err := RemoveImageGenerationToolFromResponsesJSON(noTools)
+	require.NoError(t, err)
+	assert.False(t, changed)
+	assert.Equal(t, noTools, out)
+
+	// Fast path: tools without image_generation returns original slice unchanged.
+	otherTools := []byte(`{"model":"gpt-6.3-astra","tools":[{"type":"function","name":"exec"}]}`)
+	out, changed, err = RemoveImageGenerationToolFromResponsesJSON(otherTools)
+	require.NoError(t, err)
+	assert.False(t, changed)
+	assert.Equal(t, otherTools, out)
+
+	// Duplicate tools keys: last tools key wins (matching json.Unmarshal).
+	dupTools := []byte(`{"model":"gpt-6.3-astra","tools":[],"tools":[{"type":"image_generation"}]}`)
+	out, changed, err = RemoveImageGenerationToolFromResponsesJSON(dupTools)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.False(t, gjson.GetBytes(out, "tools").Exists())
+
+	// Invalid JSON, non-object JSON, and excessive nesting depth still return an error.
+	_, _, err = RemoveImageGenerationToolFromResponsesJSON([]byte(`{invalid`))
+	require.Error(t, err)
+	_, _, err = RemoveImageGenerationToolFromResponsesJSON([]byte(`[]`))
+	require.Error(t, err)
+
+	deep := make([]byte, 0, 20_050)
+	deep = append(deep, `{"model":"gpt-6.3-astra","input":`...)
+	for i := 0; i < 10_001; i++ {
+		deep = append(deep, '[')
+	}
+	for i := 0; i < 10_001; i++ {
+		deep = append(deep, ']')
+	}
+	deep = append(deep, '}')
+	_, _, err = RemoveImageGenerationToolFromResponsesJSON(deep)
+	require.Error(t, err)
+}
+
+func TestMessageSetMediaContentSurvivesDeepCopy(t *testing.T) {
+	msg := &Message{Role: "user"}
+	msg.SetMediaContent([]MediaContent{
+		{Type: ContentTypeText, Text: "hello"},
+		{Type: ContentTypeImageURL, ImageUrl: MessageImageUrl{Url: "https://example.com/a.png"}},
+	})
+
+	copied, err := common.DeepCopy(msg)
+	require.NoError(t, err)
+	parsed := copied.ParseContent()
+	require.Len(t, parsed, 2)
+	assert.Equal(t, "hello", parsed[0].Text)
+
+	// Mutating copied media slice must not mutate original message.
+	parsed[0].Text = "mutated"
+	assert.Equal(t, "hello", msg.ParseContent()[0].Text)
 }
