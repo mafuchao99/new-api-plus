@@ -233,6 +233,19 @@ export function formatUseTime(seconds: number): string {
 }
 
 /**
+ * Format byte size into a compact human-readable string (B / KB / MB / GB)
+ */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '-'
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  const kb = bytes / 1024
+  if (kb < 1024) return `${kb.toFixed(1)} KB`
+  const mb = kb / 1024
+  if (mb < 1024) return `${mb.toFixed(2)} MB`
+  return `${(mb / 1024).toFixed(2)} GB`
+}
+
+/**
  * Format timestamp to date input value (YYYY-MM-DDTHH:mm)
  */
 export function formatTimestampForInput(timestamp: number): string {

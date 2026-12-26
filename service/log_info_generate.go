@@ -98,6 +98,7 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 
 	other["admin_info"] = adminInfo
 	appendRequestPath(ctx, relayInfo, other)
+	appendRequestBodySize(ctx, relayInfo, other)
 	appendRequestConversionChain(relayInfo, other)
 	appendFinalRequestFormat(relayInfo, other)
 	appendBillingInfo(relayInfo, other)
@@ -112,6 +113,23 @@ func appendParamOverrideInfo(relayInfo *relaycommon.RelayInfo, other map[string]
 		return
 	}
 	other["po"] = relayInfo.ParamOverrideAudit
+}
+
+func appendRequestBodySize(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other map[string]interface{}) {
+	if other == nil {
+		return
+	}
+	var size int64
+	if relayInfo != nil && relayInfo.RequestBodyBytes > 0 {
+		size = relayInfo.RequestBodyBytes
+	} else if cached := common.GetCachedBodySize(ctx); cached > 0 {
+		size = cached
+	} else if relayInfo != nil && relayInfo.UpstreamRequestBodySize > 0 {
+		size = relayInfo.UpstreamRequestBodySize
+	}
+	if size > 0 {
+		other["request_body_bytes"] = size
+	}
 }
 
 func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other map[string]interface{}) {

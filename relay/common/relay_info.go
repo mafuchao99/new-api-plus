@@ -155,6 +155,10 @@ type RelayInfo struct {
 	UseRuntimeHeadersOverride             bool
 	ParamOverrideAudit                    []string
 
+	// RequestBodyBytes is the inbound client request body size in bytes captured
+	// when RelayInfo is initialized, recorded in usage logs for latency diagnostics.
+	RequestBodyBytes int64
+
 	// UpstreamRequestBodySize is the byte size of the marshaled upstream request
 	// body. It is set when the body is wrapped in a BodyStorage (see
 	// relay/common/outbound_body.go), so that DoApiRequest can populate
@@ -503,9 +507,10 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 
 		isFirstResponse: true,
 		RelayMode:       relayconstant.Path2RelayMode(c.Request.URL.Path),
-		RequestURLPath:  c.Request.URL.String(),
-		RequestHeaders:  cloneRequestHeaders(c),
-		IsStream:        isStream,
+		RequestURLPath:   c.Request.URL.String(),
+		RequestHeaders:   cloneRequestHeaders(c),
+		RequestBodyBytes: common.GetCachedBodySize(c),
+		IsStream:         isStream,
 
 		StartTime:         startTime,
 		FirstResponseTime: startTime.Add(-time.Second),
@@ -870,22 +875,47 @@ func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOther
 }
 
 func hasRemovableDisabledField(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings) bool {
-	values := gjson.GetManyBytes(
-		jsonData,
-		"service_tier",
-		"inference_geo",
-		"speed",
-		"store",
-		"safety_identifier",
-		"stream_options.include_obfuscation",
-	)
-
-	return (!channelOtherSettings.AllowServiceTier && values[0].Exists()) ||
-		(!channelOtherSettings.AllowInferenceGeo && values[1].Exists()) ||
-		(!channelOtherSettings.AllowSpeed && values[2].Exists()) ||
-		(channelOtherSettings.DisableStore && values[3].Exists()) ||
-		(!channelOtherSettings.AllowSafetyIdentifier && values[4].Exists()) ||
-		(!channelOtherSettings.AllowIncludeObfuscation && values[5].Exists())
+	parsed := gjson.Parse(common.ByteSliceToString(jsonData))
+	if !parsed.IsObject() {
+		return false
+	}
+	found := false
+	parsed.ForEach(func(key, value gjson.Result) bool {
+		switch key.String() {
+		case "service_tier":
+			if !channelOtherSettings.AllowServiceTier {
+				found = true
+				return false
+			}
+		case "inference_geo":
+			if !channelOtherSettings.AllowInferenceGeo {
+				found = true
+				return false
+			}
+		case "speed":
+			if !channelOtherSettings.AllowSpeed {
+				found = true
+				return false
+			}
+		case "store":
+			if channelOtherSettings.DisableStore {
+				found = true
+				return false
+			}
+		case "safety_identifier":
+			if !channelOtherSettings.AllowSafetyIdentifier {
+				found = true
+				return false
+			}
+		case "stream_options":
+			if !channelOtherSettings.AllowIncludeObfuscation && value.IsObject() && value.Get("include_obfuscation").Exists() {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 // RemoveGeminiDisabledFields removes disabled fields from Gemini request JSON data

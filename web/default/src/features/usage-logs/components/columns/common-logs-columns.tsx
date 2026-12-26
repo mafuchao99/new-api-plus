@@ -37,6 +37,7 @@ import {
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import {
+  formatBytes,
   formatUseTime,
   formatLogQuota,
   formatTimestampToDate,
@@ -624,6 +625,17 @@ export function useCommonLogsColumns(isAdmin: boolean): ColumnDef<UsageLog>[] {
         const useTime = row.getValue('use_time') as number
         const other = parseLogOther(log.other)
         const frt = other?.frt
+        const requestBodyBytes = other?.request_body_bytes
+        let requestBodySizeClass = ''
+        if (requestBodyBytes != null && requestBodyBytes >= 5 * 1024 * 1024) {
+          requestBodySizeClass = 'font-medium text-rose-600 dark:text-rose-400'
+        } else if (
+          requestBodyBytes != null &&
+          requestBodyBytes >= 1024 * 1024
+        ) {
+          requestBodySizeClass =
+            'font-medium text-amber-600 dark:text-amber-400'
+        }
         const tokensPerSecond =
           useTime > 0 && log.completion_tokens > 0
             ? log.completion_tokens / useTime
@@ -688,6 +700,17 @@ export function useCommonLogsColumns(isAdmin: boolean): ColumnDef<UsageLog>[] {
                       {Math.round(tokensPerSecond)}
                     </span>
                     {' t/s'}
+                  </>
+                )}
+                {requestBodyBytes != null && requestBodyBytes > 0 && (
+                  <>
+                    {' · '}
+                    <span
+                      className={cn('tabular-nums', requestBodySizeClass)}
+                      title={`${t('Request Size')}: ${requestBodyBytes.toLocaleString()} B`}
+                    >
+                      {formatBytes(requestBodyBytes)}
+                    </span>
                   </>
                 )}
               </span>

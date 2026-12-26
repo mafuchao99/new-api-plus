@@ -95,6 +95,28 @@ func GetBodyStorage(c *gin.Context) (BodyStorage, error) {
 	return bs, nil
 }
 
+// GetCachedBodySize returns the inbound request body byte size from already-cached
+// body storage without reading c.Request.Body. Falls back to ContentLength when positive.
+func GetCachedBodySize(c *gin.Context) int64 {
+	if c == nil {
+		return 0
+	}
+	if storage, exists := c.Get(KeyBodyStorage); exists && storage != nil {
+		if bs, ok := storage.(BodyStorage); ok {
+			return bs.Size()
+		}
+	}
+	if cached, exists := c.Get(KeyRequestBody); exists && cached != nil {
+		if b, ok := cached.([]byte); ok {
+			return int64(len(b))
+		}
+	}
+	if c.Request != nil && c.Request.ContentLength > 0 {
+		return c.Request.ContentLength
+	}
+	return 0
+}
+
 // CleanupBodyStorage 清理请求体存储（应在请求结束时调用）
 func CleanupBodyStorage(c *gin.Context) {
 	if storage, exists := c.Get(KeyBodyStorage); exists && storage != nil {

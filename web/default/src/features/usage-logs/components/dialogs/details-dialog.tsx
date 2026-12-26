@@ -40,7 +40,12 @@ import { Label } from '@/components/ui/label'
 import { DynamicPricingBreakdown } from '@/features/pricing/components/dynamic-pricing-breakdown'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
-import { formatLogQuota, formatTokens, formatUseTime } from '@/lib/format'
+import {
+  formatBytes,
+  formatLogQuota,
+  formatTokens,
+  formatUseTime,
+} from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import type { UsageLog } from '../../data/schema'
@@ -764,6 +769,30 @@ export function DetailsDialog(props: DetailsDialogProps) {
                     )}
                 </span>
               }
+            />
+          )}
+
+          {other?.request_body_bytes != null && other.request_body_bytes > 0 && (
+            <DetailRow
+              label={t('Request Size')}
+              value={
+                <span
+                  className={cn(
+                    'tabular-nums',
+                    other.request_body_bytes >= 5 * 1024 * 1024 &&
+                      'font-medium text-rose-600 dark:text-rose-400',
+                    other.request_body_bytes >= 1024 * 1024 &&
+                      other.request_body_bytes < 5 * 1024 * 1024 &&
+                      'font-medium text-amber-600 dark:text-amber-400'
+                  )}
+                >
+                  {formatBytes(other.request_body_bytes)}{' '}
+                  <span className='text-muted-foreground font-normal'>
+                    ({other.request_body_bytes.toLocaleString()} B)
+                  </span>
+                </span>
+              }
+              mono
             />
           )}
         </div>
