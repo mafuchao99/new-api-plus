@@ -8,12 +8,35 @@ import (
 // to record soft errors, signal fatal stops, or mark normal completion.
 // StreamScannerHandler checks IsStopped() after each callback invocation.
 type StreamResult struct {
-	status  *relaycommon.StreamStatus
-	stopped bool
+	status        *relaycommon.StreamStatus
+	timingAttempt *relaycommon.AttemptTiming
+	arrivedNs     int64
+	stopped       bool
 }
 
-func newStreamResult(status *relaycommon.StreamStatus) *StreamResult {
-	return &StreamResult{status: status}
+func newStreamResult(status *relaycommon.StreamStatus, attempt *relaycommon.AttemptTiming) *StreamResult {
+	return &StreamResult{
+		status:        status,
+		timingAttempt: attempt,
+	}
+}
+
+// TimingAttempt returns the isolated AttemptTiming for the current stream
+// attempt, preventing stale callbacks from writing into a later retry.
+func (r *StreamResult) TimingAttempt() *relaycommon.AttemptTiming {
+	if r == nil {
+		return nil
+	}
+	return r.timingAttempt
+}
+
+// ArrivedNs returns the monotonic nanosecond offset relative to
+// RelayInfo.StartTime captured by the scanner when this SSE frame arrived.
+func (r *StreamResult) ArrivedNs() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.arrivedNs
 }
 
 // Error records a soft error. The stream continues processing.

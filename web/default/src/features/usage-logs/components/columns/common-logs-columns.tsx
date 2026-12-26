@@ -29,6 +29,11 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover'
 import {
+  HoverCard,
+  HoverCardContent,
+  HoverCardTrigger,
+} from '@/components/ui/hover-card'
+import {
   Tooltip,
   TooltipContent,
   TooltipProvider,
@@ -62,9 +67,11 @@ import {
   getLogTypeConfig,
   isPerCallBilling,
 } from '../../lib/utils'
+import { hasRenderableTimingStages } from '../../lib/timing-waterfall'
 import type { LogOtherData } from '../../types'
 import { DetailsDialog } from '../dialogs/details-dialog'
 import { ModelBadge } from '../model-badge'
+import { RequestTimingHoverSummary } from '../request-timing-waterfall'
 import { useUsageLogsContext } from '../usage-logs-provider'
 
 interface DetailSegment {
@@ -656,40 +663,76 @@ export function useCommonLogsColumns(isAdmin: boolean): ColumnDef<UsageLog>[] {
             'border border-border/60 bg-muted/30 dark:border-border/40 dark:bg-muted/20',
         }
 
+        const hasTimingBreakdown = hasRenderableTimingStages(
+          other,
+          log.is_stream
+        )
+
+        const timingBadgeContent = (
+          <>
+            <StatusBadge
+              label={formatUseTime(useTime)}
+              variant={timeVariant as StatusBadgeProps['variant']}
+              size='sm'
+              copyable={false}
+              className={cn('rounded-md font-mono', timingBgMap[timeVariant])}
+            />
+            {log.is_stream &&
+              (frt != null && frt > 0 ? (
+                <StatusBadge
+                  label={formatUseTime(frt / 1000)}
+                  variant={frtVariant as StatusBadgeProps['variant']}
+                  size='sm'
+                  showDot={false}
+                  copyable={false}
+                  className={cn(
+                    'rounded-md font-mono',
+                    timingBgMap[frtVariant]
+                  )}
+                />
+              ) : (
+                <StatusBadge
+                  label='N/A'
+                  variant='neutral'
+                  size='sm'
+                  showDot={false}
+                  copyable={false}
+                  className={cn('rounded-md font-mono', timingBgMap.neutral)}
+                />
+              ))}
+          </>
+        )
+
         return (
           <div className='flex flex-col gap-1'>
-            <div className='flex items-center gap-1.5'>
-              <StatusBadge
-                label={formatUseTime(useTime)}
-                variant={timeVariant as StatusBadgeProps['variant']}
-                size='sm'
-                copyable={false}
-                className={cn('rounded-md font-mono', timingBgMap[timeVariant])}
-              />
-              {log.is_stream &&
-                (frt != null && frt > 0 ? (
-                  <StatusBadge
-                    label={formatUseTime(frt / 1000)}
-                    variant={frtVariant as StatusBadgeProps['variant']}
-                    size='sm'
-                    showDot={false}
-                    copyable={false}
-                    className={cn(
-                      'rounded-md font-mono',
-                      timingBgMap[frtVariant]
-                    )}
-                  />
-                ) : (
-                  <StatusBadge
-                    label='N/A'
-                    variant='neutral'
-                    size='sm'
-                    showDot={false}
-                    copyable={false}
-                    className={cn('rounded-md font-mono', timingBgMap.neutral)}
-                  />
-                ))}
-            </div>
+            {hasTimingBreakdown ? (
+              <HoverCard>
+                <HoverCardTrigger
+                  delay={180}
+                  closeDelay={80}
+                  render={
+                    <button
+                      type='button'
+                      aria-label={t('Timing Breakdown')}
+                      className='inline-flex cursor-help items-center gap-1.5 rounded-md border-0 bg-transparent p-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+                    >
+                      {timingBadgeContent}
+                    </button>
+                  }
+                />
+                <HoverCardContent
+                  side='bottom'
+                  align='start'
+                  className='w-72 p-3'
+                >
+                  <RequestTimingHoverSummary log={log} other={other} />
+                </HoverCardContent>
+              </HoverCard>
+            ) : (
+              <div className='inline-flex items-center gap-1.5'>
+                {timingBadgeContent}
+              </div>
+            )}
             <div className='flex items-center gap-1 [font-family:var(--font-body)] !text-xs leading-none'>
               <span className='text-muted-foreground/60 [font-family:var(--font-body)] !text-xs leading-none'>
                 {log.is_stream ? t('Stream') : t('Non-stream')}

@@ -218,6 +218,7 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 		}
 		if exited {
+			info.Timing.MarkResponseEnd(info.StartTime)
 			if info.ReceivedResponseCount == receivedBefore {
 				written := 0
 				if c != nil && c.Writer != nil {
@@ -301,7 +302,12 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		})
 	}
 
-	dataChan := make(chan string, 10)
+	type streamFrame struct {
+		data      string
+		arrivedNs int64
+	}
+	attempt := info.Timing.CurrentAttempt()
+	dataChan := make(chan streamFrame, 10)
 
 	wg.Add(1)
 	gopool.Go(func() {
@@ -313,15 +319,16 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 			cancel()
 		}()
-		sr := newStreamResult(info.StreamStatus)
-		for data := range dataChan {
+		sr := newStreamResult(info.StreamStatus, attempt)
+		for frame := range dataChan {
 			if c.Request.Context().Err() != nil {
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
 				return
 			}
 			sr.reset()
+			sr.arrivedNs = frame.arrivedNs
 			writeMutex.Lock()
-			dataHandler(data, sr)
+			dataHandler(frame.data, sr)
 			writeMutex.Unlock()
 			if sr.IsStopped() {
 				return
@@ -355,9 +362,10 @@ func streamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			if info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
 				info.SetFirstResponseTime()
 			}
+			arrivedNs := relaycommon.OffsetSinceStart(info.StartTime)
 			info.ReceivedResponseCount++
 			select {
-			case dataChan <- data:
+			case dataChan <- streamFrame{data: data, arrivedNs: arrivedNs}:
 				return true
 			case <-ctx.Done():
 				return false

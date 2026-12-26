@@ -99,6 +99,7 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	other["admin_info"] = adminInfo
 	appendRequestPath(ctx, relayInfo, other)
 	appendRequestBodySize(ctx, relayInfo, other)
+	appendRequestTiming(relayInfo, other)
 	appendRequestConversionChain(relayInfo, other)
 	appendFinalRequestFormat(relayInfo, other)
 	appendBillingInfo(relayInfo, other)
@@ -129,6 +130,15 @@ func appendRequestBodySize(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, o
 	}
 	if size > 0 {
 		other["request_body_bytes"] = size
+	}
+}
+
+func appendRequestTiming(relayInfo *relaycommon.RelayInfo, other map[string]interface{}) {
+	if relayInfo == nil || other == nil {
+		return
+	}
+	if breakdown := relayInfo.Timing.BuildBreakdown(relayInfo.StartTime, relayInfo.FirstResponseTime, relayInfo.IsStream); breakdown != nil {
+		other["timing"] = breakdown
 	}
 }
 

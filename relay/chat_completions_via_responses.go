@@ -466,6 +466,7 @@ func chatJSONViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adaptor c
 			service.ResetStatusCode(newApiErr, statusCodeMappingStr)
 			return usage, newApiErr
 		}
+		info.Timing.MarkResponseEnd(info.StartTime)
 		return usage, nil
 	}
 
@@ -474,5 +475,6 @@ func chatJSONViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adaptor c
 		service.ResetStatusCode(newApiErr, statusCodeMappingStr)
 		return nil, newApiErr
 	}
+	info.Timing.MarkResponseEnd(info.StartTime)
 	return usage, nil
 }

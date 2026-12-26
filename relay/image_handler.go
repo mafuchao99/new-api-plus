@@ -122,6 +122,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
 	}
+	info.Timing.MarkResponseEnd(info.StartTime)
 
 	imageN := uint(1)
 	if request.N != nil {

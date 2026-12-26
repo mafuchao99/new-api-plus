@@ -179,20 +179,183 @@ func ProcessStreamResponse(streamResponse dto.ChatCompletionsStreamResponse, res
 	return nil
 }
 
-func processTokenData(relayMode int, data string, responseTextBuilder *strings.Builder, toolCount *int) error {
+func responsesOutputHasReasoningContent(item *dto.ResponsesOutput) bool {
+	if item == nil {
+		return false
+	}
+	for _, c := range item.Content {
+		if c.Text != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func responsesOutputHasVisibleContent(item *dto.ResponsesOutput) bool {
+	if item == nil {
+		return false
+	}
+	for _, c := range item.Content {
+		if c.Text != "" || c.Refusal != "" {
+			return true
+		}
+	}
+	if hasNonEmptyJSONValue(item.Arguments) || hasNonEmptyJSONValue(item.Input) {
+		return true
+	}
+	if (item.Type == "function_call" || item.Type == "custom_tool_call") && item.Name != "" {
+		return true
+	}
+	return false
+}
+
+// observeResponsesStreamTiming classifies an already-decoded Responses SSE event
+// into first visible reasoning vs first visible answer/tool output with O(1)
+// short-circuiting once visible output has arrived.
+func observeResponsesStreamTiming(attempt *relaycommon.AttemptTiming, arrivedNs int64, event *dto.ResponsesStreamResponse) {
+	if attempt == nil || event == nil || attempt.HasFirstOutput() {
+		return
+	}
+	switch event.Type {
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		if event.Delta != "" {
+			attempt.MarkFirstReasoningAt(arrivedNs)
+		}
+	case "response.reasoning_summary_text.done", "response.reasoning_text.done":
+		if event.Text != "" || (event.Part != nil && event.Part.Text != "") {
+			attempt.MarkFirstReasoningAt(arrivedNs)
+		}
+	case "response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
+		if event.Part != nil && event.Part.Text != "" {
+			attempt.MarkFirstReasoningAt(arrivedNs)
+		}
+	case "response.output_text.delta", "response.refusal.delta",
+		"response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
+		if event.Delta != "" {
+			attempt.MarkFirstOutputAt(arrivedNs)
+		}
+	case "response.output_text.done":
+		if event.Text != "" {
+			attempt.MarkFirstOutputAt(arrivedNs)
+		}
+	case "response.refusal.done":
+		if event.Refusal != "" {
+			attempt.MarkFirstOutputAt(arrivedNs)
+		}
+	case "response.function_call_arguments.done":
+		if hasNonEmptyJSONValue(event.Arguments) {
+			attempt.MarkFirstOutputAt(arrivedNs)
+		}
+	case "response.custom_tool_call_input.done":
+		if hasNonEmptyJSONValue(event.Input) {
+			attempt.MarkFirstOutputAt(arrivedNs)
+		}
+	case "response.output_item.added", "response.output_item.done":
+		if event.Item == nil {
+			return
+		}
+		if event.Item.Type == "reasoning" {
+			if responsesOutputHasReasoningContent(event.Item) {
+				attempt.MarkFirstReasoningAt(arrivedNs)
+			}
+			return
+		}
+		if responsesOutputHasVisibleContent(event.Item) {
+			attempt.MarkFirstOutputAt(arrivedNs)
+		}
+	case "response.completed", "response.done", "response.incomplete":
+		if event.Response == nil {
+			return
+		}
+		for i := range event.Response.Output {
+			item := &event.Response.Output[i]
+			if item.Type == "reasoning" {
+				if responsesOutputHasReasoningContent(item) {
+					attempt.MarkFirstReasoningAt(arrivedNs)
+				}
+				continue
+			}
+			if responsesOutputHasVisibleContent(item) {
+				attempt.MarkFirstOutputAt(arrivedNs)
+				return
+			}
+		}
+	}
+}
+
+func observeOpenAIChatStreamTiming(attempt *relaycommon.AttemptTiming, arrivedNs int64, resp *dto.ChatCompletionsStreamResponse, rawData string) {
+	if attempt == nil || resp == nil || attempt.HasFirstOutput() {
+		return
+	}
+	for _, choice := range resp.Choices {
+		if choice.Delta.GetReasoningContent() != "" {
+			attempt.MarkFirstReasoningAt(arrivedNs)
+		}
+		if choice.Delta.GetContentString() != "" ||
+			(choice.Delta.Refusal != nil && *choice.Delta.Refusal != "") ||
+			len(choice.Delta.ToolCalls) > 0 {
+			attempt.MarkFirstOutputAt(arrivedNs)
+			return
+		}
+	}
+	// Probe extended OpenAI-compatible delta fields only before first visible output
+	// and only when the raw payload actually mentions one of those keys.
+	if rawData != "" && len(resp.Choices) > 0 &&
+		(strings.Contains(rawData, `"reasoning_details"`) ||
+			strings.Contains(rawData, `"function_call"`) ||
+			strings.Contains(rawData, `"audio"`) ||
+			strings.Contains(rawData, `"annotations"`) ||
+			strings.Contains(rawData, `"images"`)) {
+		var probe openAIStreamOutputProbe
+		if err := common.UnmarshalJsonStr(rawData, &probe); err == nil {
+			for _, choice := range probe.Choices {
+				if hasNonEmptyJSONValue(choice.Delta.ReasoningDetails) {
+					attempt.MarkFirstReasoningAt(arrivedNs)
+				}
+				if hasNonEmptyJSONValue(choice.Delta.FunctionCall) ||
+					hasNonEmptyJSONValue(choice.Delta.Audio) ||
+					hasNonEmptyJSONValue(choice.Delta.Annotations) ||
+					hasNonEmptyJSONValue(choice.Delta.Images) {
+					attempt.MarkFirstOutputAt(arrivedNs)
+					return
+				}
+			}
+		}
+	}
+}
+
+func processTokenData(attempt *relaycommon.AttemptTiming, arrivedNs int64, relayMode int, data string, responseTextBuilder *strings.Builder, toolCount *int) error {
 	switch relayMode {
 	case relayconstant.RelayModeChatCompletions:
 		var streamResponse dto.ChatCompletionsStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
 			return err
 		}
+		observeOpenAIChatStreamTiming(attempt, arrivedNs, &streamResponse, data)
 		return ProcessStreamResponse(streamResponse, responseTextBuilder, toolCount)
 	case relayconstant.RelayModeCompletions:
 		var streamResponse dto.CompletionsStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
 			return err
 		}
+		if attempt != nil && !attempt.HasFirstOutput() {
+			for _, choice := range streamResponse.Choices {
+				if choice.Text != "" {
+					attempt.MarkFirstOutputAt(arrivedNs)
+					break
+				}
+			}
+		}
 		processCompletionsStreamResponse(streamResponse, responseTextBuilder)
+	default:
+		// Converted upstream OpenAI Chat SSE streams (e.g. Claude->Chat, Gemini->Chat)
+		// still classify reasoning vs visible output until first visible output arrives.
+		if attempt != nil && !attempt.HasFirstOutput() {
+			var streamResponse dto.ChatCompletionsStreamResponse
+			if err := common.UnmarshalJsonStr(data, &streamResponse); err == nil {
+				observeOpenAIChatStreamTiming(attempt, arrivedNs, &streamResponse, data)
+			}
+		}
 	}
 	return nil
 }

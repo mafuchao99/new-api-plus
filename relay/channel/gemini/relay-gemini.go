@@ -1386,6 +1386,9 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var imageCount int
 	responseText := strings.Builder{}
 
+	if info != nil {
+		info.Timing.MarkExplicitClassifier()
+	}
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var geminiResponse dto.GeminiChatResponse
 		if err := common.UnmarshalJsonStr(data, &geminiResponse); err != nil {
@@ -1397,7 +1400,10 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
 		}
 
-		// 统计图片数量
+		// 统计图片数量与流式分阶段计时
+		attempt := sr.TimingAttempt()
+		arrivedNs := sr.ArrivedNs()
+		needTiming := attempt != nil && !attempt.HasFirstOutput()
 		for _, candidate := range geminiResponse.Candidates {
 			for _, part := range candidate.Content.Parts {
 				if part.InlineData != nil && part.InlineData.MimeType != "" {
@@ -1405,6 +1411,14 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 				}
 				if part.Text != "" {
 					responseText.WriteString(part.Text)
+				}
+				if needTiming {
+					if part.Thought && part.Text != "" {
+						attempt.MarkFirstReasoningAt(arrivedNs)
+					} else if !part.Thought && (part.Text != "" || part.FunctionCall != nil || part.InlineData != nil || part.ExecutableCode != nil || part.CodeExecutionResult != nil) {
+						attempt.MarkFirstOutputAt(arrivedNs)
+						needTiming = false
+					}
 				}
 			}
 		}

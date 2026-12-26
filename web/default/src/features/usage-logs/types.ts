@@ -82,6 +82,20 @@ export type LogFilters = CommonLogFilters | DrawingLogFilters | TaskLogFilters
 /**
  * Parsed data from the 'other' field in usage logs
  */
+export interface LogTimingBreakdown {
+  ingress_ms?: number
+  gateway_ms?: number
+  retry_ms?: number
+  upstream_ttfb_ms?: number
+  wait_ms?: number
+  thinking_ms?: number
+  output_ms?: number
+  first_reasoning_ms?: number
+  first_output_ms?: number
+  total_ms?: number
+  has_thinking?: boolean
+}
+
 export interface ChannelAffinityInfo {
   rule_name?: string
   selected_group?: string
@@ -178,6 +192,7 @@ export interface LogOtherData {
   audio_completion_ratio?: number
   frt?: number
   request_body_bytes?: number
+  timing?: LogTimingBreakdown
   // Tiered (expression-based) billing fields, set by backend when
   // billing_mode === 'tiered_expr'. expr_b64 is the base64-encoded billing
   // expression and matched_tier is the label of the tier that fired.

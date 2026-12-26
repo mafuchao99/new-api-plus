@@ -72,3 +72,22 @@ func TestFormatUserLogsSanitizesUserRouteMarkupAndPreservesDiscount(t *testing.T
 	// Expression markup merged into route_line_expression_multiplier and user_route_ratio fields stripped
 	assert.JSONEq(t, `{"billing_mode":"tiered_expr","route_line_billing_mode":"expression","route_line_expression_multiplier":1.5}`, logs[3].Other)
 }
+
+func TestFormatUserLogsSanitizesInternalTimingBreakdown(t *testing.T) {
+	logs := []*Log{
+		{
+			Type: LogTypeConsume,
+			Other: `{"timing":{"ingress_ms":500,"gateway_ms":120,"retry_ms":2000,"upstream_ttfb_ms":380,"wait_ms":1000,"thinking_ms":1500,"output_ms":2500,"first_reasoning_ms":4000,"first_output_ms":5500,"total_ms":8000,"has_thinking":true}}`,
+		},
+	}
+
+	formatUserLogs(logs, 0)
+
+	// gateway_ms (120) + retry_ms (2000) + upstream_ttfb_ms (380) + wait_ms (1000) = 3500
+	// Total remains strictly additive: 500 + 3500 + 1500 + 2500 = 8000.
+	assert.JSONEq(
+		t,
+		`{"timing":{"ingress_ms":500,"wait_ms":3500,"thinking_ms":1500,"output_ms":2500,"first_reasoning_ms":4000,"first_output_ms":5500,"total_ms":8000,"has_thinking":true}}`,
+		logs[0].Other,
+	)
+}

@@ -245,6 +245,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return true
 	}
 
+	info.Timing.MarkExplicitClassifier()
 	helper.ResponsesStreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if streamErr != nil {
 			sr.Stop(streamErr)
@@ -259,6 +260,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 		sawEvent = true
+		observeResponsesStreamTiming(sr.TimingAttempt(), sr.ArrivedNs(), &streamResp)
 
 		if streamErr = responsesStreamError(&streamResp); streamErr != nil {
 			counts.MergeEvent(&streamResp)

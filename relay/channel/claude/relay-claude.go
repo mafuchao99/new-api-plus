@@ -814,7 +814,53 @@ func NewStream(c *gin.Context, info *relaycommon.RelayInfo) *Stream {
 	}}
 }
 
+func observeClaudeStreamTiming(attempt *relaycommon.AttemptTiming, arrivedNs int64, claudeResponse *dto.ClaudeResponse) {
+	if attempt == nil || claudeResponse == nil || attempt.HasFirstOutput() {
+		return
+	}
+	switch claudeResponse.Type {
+	case "content_block_delta":
+		if claudeResponse.Delta != nil {
+			switch claudeResponse.Delta.Type {
+			case "thinking_delta":
+				if claudeResponse.Delta.Thinking != nil && *claudeResponse.Delta.Thinking != "" {
+					attempt.MarkFirstReasoningAt(arrivedNs)
+				}
+			case "text_delta":
+				if claudeResponse.Delta.Text != nil && *claudeResponse.Delta.Text != "" {
+					attempt.MarkFirstOutputAt(arrivedNs)
+				}
+			case "input_json_delta":
+				if claudeResponse.Delta.PartialJson != nil && *claudeResponse.Delta.PartialJson != "" {
+					attempt.MarkFirstOutputAt(arrivedNs)
+				}
+			}
+		}
+	case "content_block_start":
+		if block := claudeResponse.ContentBlock; block != nil {
+			switch block.Type {
+			case "tool_use", "server_tool_use", "mcp_tool_use":
+				attempt.MarkFirstOutputAt(arrivedNs)
+			case "text":
+				if block.Text != nil && *block.Text != "" {
+					attempt.MarkFirstOutputAt(arrivedNs)
+				}
+			}
+		}
+	}
+}
+
 func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data string) *types.NewAPIError {
+	var attempt *relaycommon.AttemptTiming
+	var arrivedNs int64
+	if info != nil {
+		attempt = info.Timing.CurrentAttempt()
+		arrivedNs = relaycommon.OffsetSinceStart(info.StartTime)
+	}
+	return s.handleDataWithTiming(c, info, data, attempt, arrivedNs)
+}
+
+func (s *Stream) handleDataWithTiming(c *gin.Context, info *relaycommon.RelayInfo, data string, attempt *relaycommon.AttemptTiming, arrivedNs int64) *types.NewAPIError {
 	var claudeResponse dto.ClaudeResponse
 	err := common.UnmarshalJsonStr(data, &claudeResponse)
 	if err != nil {
@@ -833,6 +879,7 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
 	if claudeResponse.Type == "message_stop" {
 		info.StreamStatus.MarkCompleted()
 	}
+	observeClaudeStreamTiming(attempt, arrivedNs, &claudeResponse)
 	if info.RelayFormat == types.RelayFormatClaude {
 		FormatClaudeResponseInfo(&claudeResponse, nil, s.ClaudeResponseInfo)
 
@@ -968,8 +1015,11 @@ func completeClaudeStreamUsage(c *gin.Context, info *relaycommon.RelayInfo, clau
 func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	stream := NewStream(c, info)
 	var err *types.NewAPIError
+	if info != nil {
+		info.Timing.MarkExplicitClassifier()
+	}
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		err = stream.HandleData(c, info, data)
+		err = stream.handleDataWithTiming(c, info, data, sr.TimingAttempt(), sr.ArrivedNs())
 		if err != nil {
 			sr.Stop(err)
 		}

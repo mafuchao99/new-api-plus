@@ -66,6 +66,7 @@ import {
   isPerCallBilling,
   isTimingLogType,
 } from '../../lib/utils'
+import { RequestTimingWaterfall } from '../request-timing-waterfall'
 import type { LogOtherData } from '../../types'
 
 // Maps a channel-update changed-field token (as recorded by the backend audit)
@@ -736,41 +737,48 @@ export function DetailsDialog(props: DetailsDialogProps) {
             />
           )}
 
-          {showTiming && props.log.use_time > 0 && (
-            <DetailRow
-              label={t('Response Time')}
-              value={
-                <span
-                  className={cn(
-                    'font-medium',
-                    timingTextColorClass(
-                      getResponseTimeColor(
-                        props.log.use_time,
-                        props.log.completion_tokens
+          {showTiming &&
+            (props.log.use_time > 0 || (other?.timing?.total_ms ?? 0) > 0) && (
+              <DetailRow
+                label={t('Response Time')}
+                value={
+                  <span
+                    className={cn(
+                      'font-medium',
+                      timingTextColorClass(
+                        getResponseTimeColor(
+                          props.log.use_time > 0
+                            ? props.log.use_time
+                            : (other?.timing?.total_ms ?? 0) / 1000,
+                          props.log.completion_tokens
+                        )
                       )
-                    )
-                  )}
-                >
-                  {formatUseTime(props.log.use_time)}
-                  {props.log.is_stream &&
-                    other?.frt != null &&
-                    other.frt > 0 && (
-                      <span
-                        className={cn(
-                          'font-normal',
-                          timingTextColorClass(
-                            getFirstResponseTimeColor(other.frt / 1000)
-                          )
-                        )}
-                      >
-                        {' '}
-                        (FRT: {formatUseTime(other.frt / 1000)})
-                      </span>
                     )}
-                </span>
-              }
-            />
-          )}
+                  >
+                    {formatUseTime(
+                      props.log.use_time > 0
+                        ? props.log.use_time
+                        : (other?.timing?.total_ms ?? 0) / 1000
+                    )}
+                    {props.log.is_stream &&
+                      other?.frt != null &&
+                      other.frt > 0 && (
+                        <span
+                          className={cn(
+                            'font-normal',
+                            timingTextColorClass(
+                              getFirstResponseTimeColor(other.frt / 1000)
+                            )
+                          )}
+                        >
+                          {' '}
+                          (FRT: {formatUseTime(other.frt / 1000)})
+                        </span>
+                      )}
+                  </span>
+                }
+              />
+            )}
 
           {other?.request_body_bytes != null && other.request_body_bytes > 0 && (
             <DetailRow
@@ -796,6 +804,11 @@ export function DetailsDialog(props: DetailsDialogProps) {
             />
           )}
         </div>
+
+        {/* Request timing waterfall breakdown */}
+        {showTiming && (other?.timing?.total_ms ?? 0) > 0 && (
+          <RequestTimingWaterfall log={props.log} other={other} />
+        )}
 
         {/* Request conversion (admin only, not for refund) */}
         {showConversion && (

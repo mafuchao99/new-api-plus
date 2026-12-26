@@ -133,6 +133,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	var sawTerminal bool
 	var streamErr *types.NewAPIError
 
+	info.Timing.MarkExplicitClassifier()
 	helper.ResponsesStreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
 		// 检查当前数据是否包含 completed 状态和 usage 信息
@@ -144,6 +145,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return
 		}
 		sawEvent = true
+		observeResponsesStreamTiming(sr.TimingAttempt(), sr.ArrivedNs(), &streamResponse)
 		if _, err := calls.observe(&streamResponse); err != nil {
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 			sr.Stop(streamErr)

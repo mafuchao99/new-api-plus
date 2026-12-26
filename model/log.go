@@ -89,6 +89,24 @@ func assignDisplayLogIds(logs []*Log, startIdx int) {
 	}
 }
 
+func timingFieldFloat64(v interface{}) float64 {
+	switch n := v.(type) {
+	case float64:
+		if n > 0 && !math.IsNaN(n) && !math.IsInf(n, 0) {
+			return n
+		}
+	case int:
+		if n > 0 {
+			return float64(n)
+		}
+	case int64:
+		if n > 0 {
+			return float64(n)
+		}
+	}
+	return 0
+}
+
 func formatUserLogs(logs []*Log, startIdx int) {
 	for i := range logs {
 		logs[i].ChannelName = ""
@@ -105,6 +123,22 @@ func formatUserLogs(logs []*Log, startIdx int) {
 			// delete(otherMap, "reject_reason")
 			delete(otherMap, "stream_status")
 			delete(otherMap, "request_body")
+			// Sanitize internal infrastructure timing (gateway/retry/upstream header) for end users,
+			// folding those stages into wait_ms so total_ms remains strictly additive.
+			if timingRaw, ok := otherMap["timing"].(map[string]interface{}); ok && timingRaw != nil {
+				foldedWait := timingFieldFloat64(timingRaw["wait_ms"]) +
+					timingFieldFloat64(timingRaw["gateway_ms"]) +
+					timingFieldFloat64(timingRaw["retry_ms"]) +
+					timingFieldFloat64(timingRaw["upstream_ttfb_ms"])
+				delete(timingRaw, "gateway_ms")
+				delete(timingRaw, "retry_ms")
+				delete(timingRaw, "upstream_ttfb_ms")
+				if rounded := int64(math.Round(foldedWait)); rounded > 0 {
+					timingRaw["wait_ms"] = rounded
+				} else {
+					delete(timingRaw, "wait_ms")
+				}
+			}
 			// Never expose route markup (>= 1) separately to end users; merge into effective route rate.
 			if userRouteRatio, ok := otherMap["user_route_ratio"].(float64); ok && userRouteRatio >= 1 {
 				switch mode, _ := otherMap["route_line_billing_mode"].(string); mode {

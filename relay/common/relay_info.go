@@ -159,6 +159,10 @@ type RelayInfo struct {
 	// when RelayInfo is initialized, recorded in usage logs for latency diagnostics.
 	RequestBodyBytes int64
 
+	// Timing captures lock-free monotonic per-stage milestones across the relay lifecycle.
+	// Held by pointer so shallow RelayInfo copies never copy atomic state.
+	Timing *RequestTiming
+
 	// UpstreamRequestBodySize is the byte size of the marshaled upstream request
 	// body. It is set when the body is wrapped in a BodyStorage (see
 	// relay/common/outbound_body.go), so that DoApiRequest can populate
@@ -510,6 +514,7 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 		RequestURLPath:   c.Request.URL.String(),
 		RequestHeaders:   cloneRequestHeaders(c),
 		RequestBodyBytes: common.GetCachedBodySize(c),
+		Timing:           &RequestTiming{},
 		IsStream:         isStream,
 
 		StartTime:         startTime,
@@ -526,6 +531,10 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 
 	if info.RelayMode == relayconstant.RelayModeUnknown {
 		info.RelayMode = c.GetInt("relay_mode")
+	}
+
+	if ingressTime := common.GetContextKeyTime(c, constant.ContextKeyRequestIngressTime); !ingressTime.IsZero() {
+		info.Timing.InitIngress(ingressTime, startTime)
 	}
 
 	if strings.HasPrefix(c.Request.URL.Path, "/pg") {
@@ -686,6 +695,20 @@ func (info *RelayInfo) GetEstimatePromptTokens() int {
 
 func (info *RelayInfo) IsFirstResponsePending() bool {
 	return info != nil && info.isFirstResponse
+}
+
+// ResetAttemptTiming prepares RelayInfo for a new upstream attempt in the retry
+// loop, resetting per-attempt FRT and timing milestones so a failed attempt can
+// never leak stale timestamps into the winning retry.
+func (info *RelayInfo) ResetAttemptTiming() {
+	if info == nil {
+		return
+	}
+	info.FirstResponseTime = info.StartTime.Add(-time.Second)
+	info.isFirstResponse = true
+	if info.Timing != nil {
+		info.Timing.BeginAttempt(info.StartTime)
+	}
 }
 
 func (info *RelayInfo) SetFirstResponseTime() {
