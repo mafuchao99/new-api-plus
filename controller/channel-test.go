@@ -49,6 +49,30 @@ func normalizeChannelTestEndpoint(channel *model.Channel, modelName, endpointTyp
 	if strings.HasSuffix(modelName, ratio_setting.CompactModelSuffix) {
 		return string(constant.EndpointTypeOpenAIResponseCompact)
 	}
+	if channel != nil && channel.Type == constant.ChannelTypeGemini {
+		if common.IsGeminiDecisionModel(modelName) {
+			return string(constant.EndpointTypeGeminiDecisions)
+		}
+		mappingJSON := strings.TrimSpace(channel.GetModelMapping())
+		if mappingJSON != "" && mappingJSON != "{}" {
+			var modelMap map[string]string
+			if err := common.Unmarshal([]byte(mappingJSON), &modelMap); err == nil {
+				current := modelName
+				visited := map[string]bool{current: true}
+				for {
+					next, ok := modelMap[current]
+					if !ok || next == "" || visited[next] {
+						break
+					}
+					visited[next] = true
+					current = next
+				}
+				if common.IsGeminiDecisionModel(current) {
+					return string(constant.EndpointTypeGeminiDecisions)
+				}
+			}
+		}
+	}
 	if channel != nil && channel.Type == constant.ChannelTypeCodex {
 		return string(constant.EndpointTypeOpenAIResponse)
 	}
@@ -197,6 +221,9 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 			relayFormat = types.RelayFormatClaude
 		case constant.EndpointTypeGemini:
 			relayFormat = types.RelayFormatGemini
+		case constant.EndpointTypeGeminiDecisions:
+			relayFormat = types.RelayFormatGeminiDecisions
+			isStream = false
 		case constant.EndpointTypeJinaRerank:
 			relayFormat = types.RelayFormatRerank
 		case constant.EndpointTypeImageGeneration:
@@ -220,6 +247,10 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 		if strings.Contains(c.Request.URL.Path, "/v1beta/models") {
 			relayFormat = types.RelayFormatGemini
+		}
+		if c.Request.URL.Path == "/v1beta/decisions" || c.Request.URL.Path == "/v1/decisions" {
+			relayFormat = types.RelayFormatGeminiDecisions
+			isStream = false
 		}
 		if c.Request.URL.Path == "/v1/rerank" || c.Request.URL.Path == "/rerank" {
 			relayFormat = types.RelayFormatRerank
@@ -276,6 +307,13 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		return testResult{
 			context:     c,
 			localErr:    fmt.Errorf("responses compaction test only supports openai/codex channels, got api type %d", apiType),
+			newAPIError: types.NewError(fmt.Errorf("unsupported api type: %d", apiType), types.ErrorCodeInvalidApiType),
+		}
+	}
+	if info.RelayMode == relayconstant.RelayModeGeminiDecisions && apiType != constant.APITypeGemini {
+		return testResult{
+			context:     c,
+			localErr:    fmt.Errorf("gemini decisions test only supports gemini channels, got api type %d", apiType),
 			newAPIError: types.NewError(fmt.Errorf("unsupported api type: %d", apiType), types.ErrorCodeInvalidApiType),
 		}
 	}
@@ -368,6 +406,16 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 				context:     c,
 				localErr:    errors.New("invalid response compaction request type"),
 				newAPIError: types.NewError(errors.New("invalid response compaction request type"), types.ErrorCodeConvertRequestFailed),
+			}
+		}
+	case relayconstant.RelayModeGeminiDecisions:
+		if decisionsReq, ok := request.(*dto.GeminiDecisionsRequest); ok {
+			convertedRequest = decisionsReq
+		} else {
+			return testResult{
+				context:     c,
+				localErr:    errors.New("invalid gemini decisions request type"),
+				newAPIError: types.NewError(errors.New("invalid gemini decisions request type"), types.ErrorCodeConvertRequestFailed),
 			}
 		}
 	default:
@@ -732,6 +780,12 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 			return &dto.OpenAIResponsesCompactionRequest{
 				Model: model,
 				Input: testResponsesInput,
+			}
+		case constant.EndpointTypeGeminiDecisions:
+			return &dto.GeminiDecisionsRequest{
+				Model:     model,
+				Input:     json.RawMessage(`"hi"`),
+				Questions: json.RawMessage(`{"is_greeting":{"type":"noul","instructions":"Is this message a greeting?"}}`),
 			}
 		case constant.EndpointTypeAnthropic, constant.EndpointTypeGemini, constant.EndpointTypeOpenAI:
 			// 返回 GeneralOpenAIRequest

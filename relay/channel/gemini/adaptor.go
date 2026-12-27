@@ -128,6 +128,17 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
+	if info.RelayMode == constant.RelayModeGeminiDecisions {
+		version := strings.TrimSpace(info.ApiVersion)
+		if version == "" {
+			version = strings.TrimSpace(model_setting.GetGeminiVersionSetting(info.UpstreamModelName))
+		}
+		if version == "" {
+			version = "v1beta"
+		}
+		baseURL := strings.TrimRight(info.ChannelBaseUrl, "/")
+		return fmt.Sprintf("%s/%s/decisions", baseURL, version), nil
+	}
 
 	if model_setting.GetGeminiSettings().ThinkingAdapterEnabled &&
 		!model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) {
@@ -247,6 +258,10 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 }
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
+	if info.RelayMode == constant.RelayModeGeminiDecisions {
+		return NativeGeminiDecisionsHandler(c, resp, info)
+	}
+
 	if info.RelayMode == constant.RelayModeGemini {
 		if strings.Contains(info.RequestURLPath, ":embedContent") ||
 			strings.Contains(info.RequestURLPath, ":batchEmbedContents") {

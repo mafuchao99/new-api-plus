@@ -44,7 +44,7 @@ func (r *ModelRequest) IsStream(c *gin.Context) bool {
 		return (&dto.GeminiChatRequest{}).IsStream(c)
 	case relayconstant.RelayModeAudioSpeech, relayconstant.RelayModeAudioTranscription, relayconstant.RelayModeAudioTranslation:
 		return r.StreamFormat == "sse"
-	case relayconstant.RelayModeResponsesCompact, relayconstant.RelayModeEmbeddings, relayconstant.RelayModeRerank:
+	case relayconstant.RelayModeResponsesCompact, relayconstant.RelayModeEmbeddings, relayconstant.RelayModeRerank, relayconstant.RelayModeGeminiDecisions:
 		return false
 	default:
 		if len(r.Stream) == 0 {
@@ -221,17 +221,8 @@ func Distribute() func(c *gin.Context) {
 }
 
 // channelSupportsRequestPath reports whether a channel can serve the request path.
-// Only Advanced Custom (type 58) channels are path-checked; all other channel types
-// always pass. A type-58 channel is usable only when one of its routes matches.
 func channelSupportsRequestPath(channel *model.Channel, requestPath string) bool {
-	if channel == nil {
-		return false
-	}
-	if channel.Type != constant.ChannelTypeAdvancedCustom {
-		return true
-	}
-	config := channel.GetOtherSettings().AdvancedCustom
-	return config != nil && config.SupportsPath(requestPath)
+	return model.ChannelSupportsRequestPath(channel, requestPath)
 }
 
 // getModelFromRequest 从请求中读取模型信息

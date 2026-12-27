@@ -182,6 +182,10 @@ const endpointTypeOptions: Array<{ value: string; label: string }> = [
     value: 'gemini',
     label: 'Gemini (/v1beta/models/{model}:generateContent)',
   },
+  {
+    value: 'gemini-decisions',
+    label: 'Gemini Decisions (/v1beta/decisions)',
+  },
   { value: 'jina-rerank', label: 'Jina Rerank (/v1/rerank)' },
   {
     value: 'image-generation',
@@ -196,6 +200,7 @@ const endpointSelectItemClass =
 
 const STREAM_INCOMPATIBLE_ENDPOINTS = new Set([
   'embeddings',
+  'gemini-decisions',
   'image-generation',
   'jina-rerank',
   'openai-response-compact',

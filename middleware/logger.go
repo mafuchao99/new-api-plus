@@ -2,6 +2,8 @@ package middleware
 
 import (
 	"fmt"
+	"net/url"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/gin-gonic/gin"
@@ -14,6 +16,34 @@ func RouteTag(tag string) gin.HandlerFunc {
 		c.Set(RouteTagKey, tag)
 		c.Next()
 	}
+}
+
+func sanitizeLogPath(rawPath string) string {
+	idx := strings.IndexByte(rawPath, '?')
+	if idx < 0 {
+		return rawPath
+	}
+	basePath := rawPath[:idx]
+	rawQuery := rawPath[idx+1:]
+	if rawQuery == "" {
+		return rawPath
+	}
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return basePath + "?[REDACTED]"
+	}
+	redacted := false
+	for k := range values {
+		switch strings.ToLower(k) {
+		case "key", "api_key", "apikey", "access_token", "token":
+			values.Set(k, "[REDACTED]")
+			redacted = true
+		}
+	}
+	if !redacted {
+		return rawPath
+	}
+	return basePath + "?" + values.Encode()
 }
 
 func SetUpLogger(server *gin.Engine) {
@@ -34,7 +64,7 @@ func SetUpLogger(server *gin.Engine) {
 			param.Latency,
 			param.ClientIP,
 			param.Method,
-			param.Path,
+			sanitizeLogPath(param.Path),
 		)
 	}))
 }

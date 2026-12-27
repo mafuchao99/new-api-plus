@@ -20,6 +20,8 @@ var ModelList = []string{
 	// gemma models
 	"gemma-3-1b-it", "gemma-3-4b-it", "gemma-3-12b-it",
 	"gemma-3-27b-it", "gemma-3n-e4b-it", "gemma-3n-e2b-it",
+	// decision models
+	"gemini-decision-1", "gemini-decision-2",
 	// embedding models
 	"gemini-embedding-001", "gemini-embedding-2-preview",
 	// imagen models

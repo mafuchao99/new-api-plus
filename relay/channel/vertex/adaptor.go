@@ -364,18 +364,14 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 }
 
 func (a *Adaptor) GetModelList() []string {
-	var modelList []string
-	for i, s := range ModelList {
+	modelList := make([]string, 0, len(ModelList)+len(claude.ModelList)+len(gemini.ModelList))
+	modelList = append(modelList, ModelList...)
+	modelList = append(modelList, claude.ModelList...)
+	for _, s := range gemini.ModelList {
+		if common.IsGeminiDecisionModel(s) {
+			continue
+		}
 		modelList = append(modelList, s)
-		ModelList[i] = s
-	}
-	for i, s := range claude.ModelList {
-		modelList = append(modelList, s)
-		claude.ModelList[i] = s
-	}
-	for i, s := range gemini.ModelList {
-		modelList = append(modelList, s)
-		gemini.ModelList[i] = s
 	}
 	return modelList
 }

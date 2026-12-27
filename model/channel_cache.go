@@ -223,10 +223,16 @@ func filterCachedChannels(channels []int, requestPath string, filter func(*Chann
 			}
 			continue
 		}
-		if requestPath != "" && channel.Type == constant.ChannelTypeAdvancedCustom {
-			config := channel2advancedCustomConfig[channelId]
-			if config == nil || !config.SupportsPath(requestPath) {
-				continue
+		if requestPath != "" {
+			if isDecisionsRequestPath(requestPath) {
+				if channel.Type != constant.ChannelTypeGemini {
+					continue
+				}
+			} else if channel.Type == constant.ChannelTypeAdvancedCustom {
+				config := channel2advancedCustomConfig[channelId]
+				if config == nil || !config.SupportsPath(requestPath) {
+					continue
+				}
 			}
 		}
 		if filter != nil && !filter(channel) {

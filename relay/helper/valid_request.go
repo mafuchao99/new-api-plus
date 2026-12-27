@@ -1,6 +1,8 @@
 package helper
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -15,6 +17,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/samber/lo"
+	"github.com/tidwall/gjson"
 
 	"github.com/gin-gonic/gin"
 )
@@ -33,6 +36,8 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 		} else {
 			request, err = GetAndValidateGeminiRequest(c)
 		}
+	case types.RelayFormatGeminiDecisions:
+		request, err = GetAndValidateGeminiDecisionsRequest(c)
 	case types.RelayFormatClaude:
 		request, err = GetAndValidateClaudeRequest(c)
 	case types.RelayFormatOpenAIResponses:
@@ -387,6 +392,48 @@ func GetAndValidateGeminiBatchEmbeddingRequest(c *gin.Context) (*dto.GeminiBatch
 	err := common.UnmarshalBodyReusable(c, request)
 	if err != nil {
 		return nil, err
+	}
+	return request, nil
+}
+
+func GetAndValidateGeminiDecisionsRequest(c *gin.Context) (*dto.GeminiDecisionsRequest, error) {
+	badReq := func(msg string) error {
+		return types.NewErrorWithStatusCode(errors.New(msg), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+
+	request := &dto.GeminiDecisionsRequest{}
+	err := common.UnmarshalBodyReusable(c, request)
+	if err != nil {
+		return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	if strings.TrimSpace(request.Model) == "" {
+		return nil, badReq("model is required")
+	}
+	inputTrimmed := bytes.TrimSpace(request.Input)
+	if len(inputTrimmed) == 0 {
+		return nil, badReq("input is required")
+	}
+	switch common.GetJsonType(inputTrimmed) {
+	case "string", "object":
+	case "array":
+		if gjson.GetBytes(inputTrimmed, "#").Int() == 0 {
+			return nil, badReq("input array must be non-empty")
+		}
+	default:
+		return nil, badReq("input must be a string, object, or non-empty array")
+	}
+	questionsTrimmed := bytes.TrimSpace(request.Questions)
+	if len(questionsTrimmed) == 0 || common.GetJsonType(questionsTrimmed) != "object" {
+		return nil, badReq("questions must be a non-empty JSON object")
+	}
+	var questionsMap map[string]json.RawMessage
+	if err := common.Unmarshal(questionsTrimmed, &questionsMap); err != nil || len(questionsMap) == 0 {
+		return nil, badReq("questions must be a non-empty JSON object")
+	}
+	for key, q := range questionsMap {
+		if strings.TrimSpace(key) == "" || common.GetJsonType(bytes.TrimSpace(q)) != "object" {
+			return nil, badReq("each entry in questions must be a JSON object")
+		}
 	}
 	return request, nil
 }

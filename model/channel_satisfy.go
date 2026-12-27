@@ -66,11 +66,24 @@ func ChannelSupportsModelName(channel *Channel, modelName string) bool {
 	return false
 }
 
+func isDecisionsRequestPath(requestPath string) bool {
+	if idx := strings.IndexByte(requestPath, '?'); idx >= 0 {
+		requestPath = requestPath[:idx]
+	}
+	return requestPath == "/v1beta/decisions" || requestPath == "/v1/decisions"
+}
+
 func ChannelSupportsRequestPath(channel *Channel, requestPath string) bool {
 	if channel == nil {
 		return false
 	}
-	if requestPath == "" || channel.Type != constant.ChannelTypeAdvancedCustom {
+	if requestPath == "" {
+		return true
+	}
+	if isDecisionsRequestPath(requestPath) {
+		return channel.Type == constant.ChannelTypeGemini
+	}
+	if channel.Type != constant.ChannelTypeAdvancedCustom {
 		return true
 	}
 	config := channel.GetOtherSettings().AdvancedCustom

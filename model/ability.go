@@ -109,21 +109,68 @@ func GetChannel(group string, model string, retry int, requestPath string) (*Cha
 
 func GetChannelWithFilter(group string, model string, retry int, requestPath string, filter func(*Channel) bool) (*Channel, error) {
 	var abilities []Ability
+	var err error
 
-	var err error = nil
-	channelQuery, err := getChannelQuery(group, model, retry)
-	if err != nil {
-		return nil, err
-	}
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) || common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		err = channelQuery.Order("weight DESC").Find(&abilities).Error
+	if requestPath != "" || filter != nil {
+		// Filter candidate abilities before priority-tier selection so an incompatible
+		// higher-priority channel cannot shadow eligible lower-priority channels.
+		if err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).
+			Order("priority DESC, weight DESC").
+			Find(&abilities).Error; err != nil {
+			return nil, err
+		}
+		abilities, err = filterAbilities(abilities, requestPath, filter)
+		if err != nil {
+			return nil, err
+		}
+		if len(abilities) == 0 {
+			return nil, nil
+		}
+		// Group filtered abilities by descending priority tiers and pick the retry-th tier.
+		tierIndex := 0
+		if retry > 0 {
+			tierIndex = retry
+		}
+		currentTier := 0
+		var targetPriority int64
+		hasPriority := false
+		for _, a := range abilities {
+			p := int64(0)
+			if a.Priority != nil {
+				p = *a.Priority
+			}
+			if !hasPriority {
+				targetPriority = p
+				hasPriority = true
+			} else if p != targetPriority {
+				if currentTier == tierIndex {
+					break
+				}
+				currentTier++
+				targetPriority = p
+			}
+		}
+		tierAbilities := make([]Ability, 0, len(abilities))
+		for _, a := range abilities {
+			p := int64(0)
+			if a.Priority != nil {
+				p = *a.Priority
+			}
+			if p == targetPriority {
+				tierAbilities = append(tierAbilities, a)
+			}
+		}
+		abilities = tierAbilities
 	} else {
-		err = channelQuery.Order("weight DESC").Find(&abilities).Error
+		channelQuery, queryErr := getChannelQuery(group, model, retry)
+		if queryErr != nil {
+			return nil, queryErr
+		}
+		if err = channelQuery.Order("weight DESC").Find(&abilities).Error; err != nil {
+			return nil, err
+		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	abilities = filterAbilities(abilities, requestPath, filter)
+
 	channel := Channel{}
 	if len(abilities) > 0 {
 		// Randomly choose one
@@ -148,11 +195,11 @@ func GetChannelWithFilter(group string, model string, retry int, requestPath str
 	return &channel, err
 }
 
-// filterAbilities restricts candidates by request path (for Advanced Custom
+// filterAbilities restricts candidates by request path (for Decisions / Advanced Custom
 // channels) and an optional caller-supplied predicate for the DB selection path.
-func filterAbilities(abilities []Ability, requestPath string, filter func(*Channel) bool) []Ability {
+func filterAbilities(abilities []Ability, requestPath string, filter func(*Channel) bool) ([]Ability, error) {
 	if (requestPath == "" && filter == nil) || len(abilities) == 0 {
-		return abilities
+		return abilities, nil
 	}
 
 	channelIds := make([]int, 0, len(abilities))
@@ -167,11 +214,14 @@ func filterAbilities(abilities []Ability, requestPath string, filter func(*Chann
 
 	var channels []*Channel
 	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
+		if isDecisionsRequestPath(requestPath) {
+			return nil, err
+		}
 		if filter != nil {
-			return nil
+			return nil, nil
 		}
 		// On error, fall back to unfiltered candidates to avoid blocking selection
-		return abilities
+		return abilities, nil
 	}
 
 	channelByID := make(map[int]*Channel, len(channels))
@@ -193,7 +243,7 @@ func filterAbilities(abilities []Ability, requestPath string, filter func(*Chann
 		}
 		filtered = append(filtered, ability)
 	}
-	return filtered
+	return filtered, nil
 }
 
 func (channel *Channel) AddAbilities(tx *gorm.DB) error {

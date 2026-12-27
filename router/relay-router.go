@@ -152,6 +152,9 @@ func SetRelayRouter(router *gin.Engine) {
 		httpRouter.POST("/models/*path", func(c *gin.Context) {
 			controller.Relay(c, types.RelayFormatGemini)
 		})
+		httpRouter.POST("/decisions", func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatGeminiDecisions)
+		})
 
 		// other relay routes
 		httpRouter.POST("/moderations", func(c *gin.Context) {
@@ -204,6 +207,10 @@ func SetRelayRouter(router *gin.Engine) {
 		// Gemini API 路径格式: /v1beta/models/{model_name}:{action}
 		relayGeminiRouter.POST("/models/*path", func(c *gin.Context) {
 			controller.Relay(c, types.RelayFormatGemini)
+		})
+		// Gemini Decisions API: /v1beta/decisions
+		relayGeminiRouter.POST("/decisions", func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatGeminiDecisions)
 		})
 	}
 }

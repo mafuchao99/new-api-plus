@@ -1,6 +1,17 @@
 package common
 
-import "github.com/QuantumNous/new-api/constant"
+import (
+	"strings"
+
+	"github.com/QuantumNous/new-api/constant"
+)
+
+// IsGeminiDecisionModel reports whether modelName belongs to the Gemini Decision model family
+// (e.g. gemini-decision-1, gemini-decision-2, gemini-decision-3-preview).
+func IsGeminiDecisionModel(modelName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelName))
+	return lower == "gemini-decision" || strings.HasPrefix(lower, "gemini-decision-")
+}
 
 // GetEndpointTypesByChannelType 获取渠道最优先端点类型（所有的渠道都支持 OpenAI 端点）
 func GetEndpointTypesByChannelType(channelType int, modelName string) []constant.EndpointType {
@@ -21,9 +32,13 @@ func GetEndpointTypesByChannelType(channelType int, modelName string) []constant
 	case constant.ChannelTypeAnthropic:
 		endpointTypes = []constant.EndpointType{constant.EndpointTypeAnthropic, constant.EndpointTypeOpenAI}
 	case constant.ChannelTypeVertexAi:
-		fallthrough
-	case constant.ChannelTypeGemini:
 		endpointTypes = []constant.EndpointType{constant.EndpointTypeGemini, constant.EndpointTypeOpenAI}
+	case constant.ChannelTypeGemini:
+		if IsGeminiDecisionModel(modelName) {
+			endpointTypes = []constant.EndpointType{constant.EndpointTypeGeminiDecisions}
+		} else {
+			endpointTypes = []constant.EndpointType{constant.EndpointTypeGemini, constant.EndpointTypeOpenAI}
+		}
 	case constant.ChannelTypeOpenRouter: // OpenRouter 只支持 OpenAI 端点
 		endpointTypes = []constant.EndpointType{constant.EndpointTypeOpenAI}
 	case constant.ChannelTypeXai:
