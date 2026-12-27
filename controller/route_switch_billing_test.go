@@ -51,7 +51,7 @@ func TestRouteSwitchPreservesBillingOutsideTriggeredSlot(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	require.NoError(t, model.DB.AutoMigrate(
 		&model.User{}, &model.Token{}, &model.Channel{}, &model.Log{},
-		&model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineModelPrice{}, &model.ChannelRouteBinding{},
+		&model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineUserAccess{}, &model.RouteLineModelPrice{}, &model.ChannelRouteBinding{},
 		&model.UserRouteRatio{}, &model.UserRouteRatioMeta{},
 		&model.ApiKeyRouteOverride{}, &model.RouteSwitchRule{}, &model.RouteSwitchRecord{}, &model.RouteSwitchOverride{},
 	))
@@ -402,7 +402,7 @@ func TestRouteSwitchPreservesBillingOutsideTriggeredSlot(t *testing.T) {
 	})
 	body, err = common.Marshal(tokenSaveRequest{
 		Id: editedToken.Id, Name: editedToken.Name, RemainQuota: editedToken.RemainQuota,
-		RouteOverrides: []tokenRouteOverrideRequest{{RouteSlotId: slot.Id, RouteLineId: alternate.Id}},
+		RouteOverrides: &[]tokenRouteOverrideRequest{{RouteSlotId: slot.Id, RouteLineId: alternate.Id}},
 	})
 	require.NoError(t, err)
 	response = httptest.NewRecorder()
@@ -509,7 +509,7 @@ func TestRouteSwitchRespectsLockedTokens(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	require.NoError(t, model.DB.AutoMigrate(
 		&model.User{}, &model.Token{}, &model.Channel{},
-		&model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineModelPrice{}, &model.ChannelRouteBinding{},
+		&model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineUserAccess{}, &model.RouteLineModelPrice{}, &model.ChannelRouteBinding{},
 		&model.ApiKeyRouteOverride{}, &model.RouteSwitchRule{}, &model.RouteSwitchRecord{}, &model.RouteSwitchOverride{},
 	))
 	service.InvalidateRouteSwitchRules()

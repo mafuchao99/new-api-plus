@@ -66,6 +66,7 @@ func TestValidateLockedRouteLineChannel(t *testing.T) {
 		&model.Token{},
 		&model.RouteSlot{},
 		&model.RouteLine{},
+		&model.RouteLineUserAccess{},
 		&model.ChannelRouteBinding{},
 		&model.RouteLineModelPrice{},
 		&model.ApiKeyRouteOverride{},

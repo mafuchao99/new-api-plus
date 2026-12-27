@@ -111,8 +111,10 @@ func migrateTokenControllerRouteTestDB(t *testing.T, db *gorm.DB) {
 	t.Helper()
 
 	if err := db.AutoMigrate(
+		&model.User{},
 		&model.RouteSlot{},
 		&model.RouteLine{},
+		&model.RouteLineUserAccess{},
 		&model.RouteLineModelPrice{},
 		&model.ChannelRouteBinding{},
 		&model.ApiKeyRouteOverride{},

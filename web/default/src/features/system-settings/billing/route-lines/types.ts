@@ -62,6 +62,24 @@ export type RouteLineBinding = {
   weight: number
 }
 
+export type RouteLineAccessMode = 'public' | 'exclusive'
+
+export type RouteLineAccessUser = {
+  id: number
+  username: string
+  display_name: string
+  role: number
+  status: number
+  group: string
+}
+
+export type RouteLineAccessConfig = {
+  routeLineId: number
+  accessMode: RouteLineAccessMode
+  accessType: 'allow' | 'deny'
+  users: RouteLineAccessUser[]
+}
+
 export type RouteLine = {
   id: number
   slotId?: number | null
@@ -70,6 +88,9 @@ export type RouteLine = {
   name: string
   description: string
   defaultRatio?: number | null
+  accessMode: RouteLineAccessMode
+  allowedUserCount: number
+  deniedUserCount: number
   visible: boolean
   enabled: boolean
   sort: number
@@ -116,6 +137,9 @@ export type ApiRouteLine = {
   name: string
   description: string
   default_ratio?: number | null
+  access_mode?: RouteLineAccessMode
+  allowed_user_count?: number
+  denied_user_count?: number
   visible: boolean
   enabled: boolean
   sort: number
@@ -142,10 +166,16 @@ export type RouteLinePayload = {
   name: string
   description: string
   default_ratio?: number | null
+  access_mode: RouteLineAccessMode
   visible: boolean
   enabled: boolean
   sort: number
   remark: string
+}
+
+export type SaveRouteLineAccessPayload = {
+  access_mode?: RouteLineAccessMode
+  user_ids: number[]
 }
 
 export type RouteSlotPayload = {
@@ -200,9 +230,14 @@ export type DeleteTarget =
     }
 
 export type SlotFilterValue = 'all' | 'unassigned' | number
-export type LineStatusFilter = 'all' | 'enabled' | 'disabled' | 'hidden'
+export type LineStatusFilter =
+  | 'all'
+  | 'enabled'
+  | 'disabled'
+  | 'hidden'
+  | 'exclusive'
 export type LineViewMode = 'grouped' | 'table'
-export type DetailSheetTab = 'prices' | 'bindings'
+export type DetailSheetTab = 'prices' | 'bindings' | 'access'
 
 export const routeLineSchema = z.object({
   slotId: z.string().trim(),
@@ -226,6 +261,7 @@ export const routeLineSchema = z.object({
     .max(500, 'Description must be less than 500 characters'),
   remark: z.string().trim().max(255, 'Remark must be less than 255 characters'),
   sort: z.number().int('Sort must be an integer'),
+  accessMode: z.enum(['public', 'exclusive']),
   visible: z.boolean(),
   enabled: z.boolean(),
   defaultRatio: z

@@ -51,6 +51,7 @@ type ApiKeyEffectiveRouteLine struct {
 
 type tokenRouteTarget struct {
 	Id                int
+	UserId            int
 	Key               string
 	RouteLocked       bool
 	LockedRouteSlotId *int
@@ -113,6 +114,25 @@ func preserveAutomaticallyLockedRoutesTx(tx *gorm.DB, tokenId int, overrides []A
 	return result, nil
 }
 
+func ListTokenOwnerUserIds(userId int, tokenIds []int) ([]int, error) {
+	if userId > 0 {
+		return []int{userId}, nil
+	}
+	cleanIds := uniquePositiveInts(tokenIds)
+	if len(cleanIds) == 0 {
+		return []int{}, nil
+	}
+	var owners []int
+	if err := DB.
+		Model(&Token{}).
+		Distinct("user_id").
+		Where("id IN ?", cleanIds).
+		Pluck("user_id", &owners).Error; err != nil {
+		return nil, err
+	}
+	return uniquePositiveInts(owners), nil
+}
+
 func ListTokenRouteOverridesByTokenIds(tokenIds []int) ([]ApiKeyRouteOverride, error) {
 	overrides := make([]ApiKeyRouteOverride, 0)
 	if len(tokenIds) == 0 {
@@ -129,7 +149,7 @@ func resolveTokenRouteTargetsTx(tx *gorm.DB, userId int, tokenIds []int) ([]toke
 	targets := make([]tokenRouteTarget, 0)
 	query := tx.
 		Model(&Token{}).
-		Select([]string{"id", commonKeyCol, "route_locked", "locked_route_slot_id"})
+		Select([]string{"id", "user_id", commonKeyCol, "route_locked", "locked_route_slot_id"})
 	if userId > 0 {
 		query = query.Where("user_id = ?", userId)
 	}
@@ -141,6 +161,66 @@ func resolveTokenRouteTargetsTx(tx *gorm.DB, userId int, tokenIds []int) ([]toke
 	}
 	err := query.Order("id ASC").Find(&targets).Error
 	return targets, err
+}
+
+func verifyRouteTargetsAccessTx(tx *gorm.DB, targets []tokenRouteTarget, routeSlotId int, routeLineId int) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	var slot RouteSlot
+	if err := tx.First(&slot, "id = ?", routeSlotId).Error; err != nil {
+		return err
+	}
+	if !slot.Enabled {
+		return errors.New("route slot is disabled")
+	}
+	effectiveLineId := routeLineId
+	if effectiveLineId == 0 {
+		if slot.DefaultRouteLineId == nil || *slot.DefaultRouteLineId <= 0 {
+			return errors.New("route slot default route line is not configured")
+		}
+		effectiveLineId = *slot.DefaultRouteLineId
+	}
+
+	var line RouteLine
+	if err := lockForUpdate(tx).First(&line, "id = ?", effectiveLineId).Error; err != nil {
+		return err
+	}
+	if !line.Enabled || !line.Visible {
+		return errors.New("route line is not available")
+	}
+	if line.SlotId == nil || *line.SlotId != slot.Id {
+		return errors.New("route line must belong to the selected route slot")
+	}
+
+	ownerIds := make([]int, 0, len(targets))
+	for _, target := range targets {
+		if target.UserId > 0 {
+			ownerIds = append(ownerIds, target.UserId)
+		}
+	}
+	ownerIds = uniquePositiveInts(ownerIds)
+	if len(ownerIds) == 0 {
+		return nil
+	}
+	adminByUser, err := getUserAdminMapTx(tx, ownerIds)
+	if err != nil {
+		return err
+	}
+	accessByUser, err := listUserRouteLineAccessMapsTx(tx, ownerIds)
+	if err != nil {
+		return err
+	}
+	for _, ownerId := range ownerIds {
+		actor := RouteLineAccessActor{
+			UserId:  ownerId,
+			IsAdmin: adminByUser[ownerId],
+		}
+		if !CanActorUseRouteLine(actor, line, accessByUser[ownerId]) {
+			return errors.New("目标用户无权使用该线路，请先在线路权限中为其授权或解除屏蔽")
+		}
+	}
+	return nil
 }
 
 func ensureRouteTargetsSwitchable(targets []tokenRouteTarget, routeSlotId int) error {
@@ -230,6 +310,9 @@ func BatchUpsertTokenRouteOverrides(userId int, tokenIds []int, routeSlotId int,
 		if err := ensureRouteTargetsSwitchable(targets, routeSlotId); err != nil {
 			return err
 		}
+		if err := verifyRouteTargetsAccessTx(tx, targets, routeSlotId, routeLineId); err != nil {
+			return err
+		}
 		targetIds := make([]int, 0, len(targets))
 		for _, target := range targets {
 			targetIds = append(targetIds, target.Id)
@@ -265,6 +348,9 @@ func BatchSetTokenRouteLock(userId int, tokenIds []int, routeSlotId int, routeLi
 		}
 		if locked {
 			if err := ensureRouteTargetsLockable(targets); err != nil {
+				return err
+			}
+			if err := verifyRouteTargetsAccessTx(tx, targets, routeSlotId, routeLineId); err != nil {
 				return err
 			}
 		}

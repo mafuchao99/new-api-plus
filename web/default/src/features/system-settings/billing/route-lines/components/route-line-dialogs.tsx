@@ -529,6 +529,7 @@ export function RouteLineFormDialog(props: {
       defaultRatio: '1',
       remark: '',
       sort: 0,
+      accessMode: 'public',
       visible: true,
       enabled: true,
     },
@@ -550,6 +551,7 @@ export function RouteLineFormDialog(props: {
             : '',
         remark: props.editingLine.remark,
         sort: props.editingLine.sort,
+        accessMode: props.editingLine.accessMode,
         visible: props.editingLine.visible,
         enabled: props.editingLine.enabled,
       })
@@ -563,6 +565,7 @@ export function RouteLineFormDialog(props: {
       defaultRatio: '1',
       remark: '',
       sort: 0,
+      accessMode: 'public',
       visible: true,
       enabled: true,
     })
@@ -579,6 +582,7 @@ export function RouteLineFormDialog(props: {
         default_ratio: parseDefaultRatio(values.defaultRatio),
         remark: values.remark.trim(),
         sort: values.sort,
+        access_mode: values.accessMode,
         visible: values.visible,
         enabled: values.enabled,
       },
@@ -806,6 +810,50 @@ export function RouteLineFormDialog(props: {
               )}
             />
           </div>
+
+          <FormField
+            control={form.control}
+            name='accessMode'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Access scope')}</FormLabel>
+                <Select
+                  value={field.value}
+                  onValueChange={(value) => {
+                    if (value === 'public' || value === 'exclusive') {
+                      field.onChange(value)
+                    }
+                  }}
+                >
+                  <FormControl>
+                    <SelectTrigger className='w-full'>
+                      <SelectValue />
+                    </SelectTrigger>
+                  </FormControl>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      <SelectItem value='public'>
+                        {t('Public line')}
+                      </SelectItem>
+                      <SelectItem value='exclusive'>
+                        {t('Exclusive line')}
+                      </SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                <FormDescription>
+                  {field.value === 'exclusive'
+                    ? t(
+                        'Only admins and allowlisted users can see and use this route line. Configure allowed users in the Access Control tab.'
+                      )
+                    : t(
+                        'All users can see and use this route line unless explicitly hidden for specific users in the Access Control tab.'
+                      )}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
 
           <div className='grid gap-3 rounded-lg border p-3'>
             <FormField

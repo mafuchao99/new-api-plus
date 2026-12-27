@@ -172,6 +172,9 @@ func TryUserAuth() func(c *gin.Context) {
 		id := session.Get("id")
 		if id != nil {
 			c.Set("id", id)
+			if role := session.Get("role"); role != nil {
+				c.Set("role", role)
+			}
 		}
 		c.Next()
 	}
@@ -208,6 +211,9 @@ func TokenOrUserAuth() func(c *gin.Context) {
 		if id := session.Get("id"); id != nil {
 			if status, ok := session.Get("status").(int); ok && status == common.UserStatusEnabled {
 				c.Set("id", id)
+				if role := session.Get("role"); role != nil {
+					c.Set("role", role)
+				}
 				c.Next()
 				return
 			}

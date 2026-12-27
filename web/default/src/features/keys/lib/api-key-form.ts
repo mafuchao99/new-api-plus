@@ -20,7 +20,7 @@ import { z } from 'zod'
 import type { TFunction } from 'i18next'
 import { parseQuotaFromDollars, quotaUnitsToDollars } from '@/lib/format'
 import { DEFAULT_GROUP } from '../constants'
-import { type ApiKeyFormData, type ApiKey } from '../types'
+import type { ApiKeyFormData, ApiKey } from '../types'
 
 // ============================================================================
 // Form Schema
@@ -90,9 +90,9 @@ export function getApiKeyFormDefaultValues(): ApiKeyFormValues {
  */
 export function transformFormDataToPayload(
   data: ApiKeyFormValues,
-  routeOverrides: ApiKeyFormData['route_overrides'] = []
+  routeOverrides?: ApiKeyFormData['route_overrides']
 ): ApiKeyFormData {
-  return {
+  const payload: ApiKeyFormData = {
     name: data.name,
     remain_quota: data.unlimited_quota
       ? 0
@@ -106,8 +106,11 @@ export function transformFormDataToPayload(
     allow_ips: data.allow_ips || '',
     group: data.group || '',
     cross_group_retry: data.group === 'auto' ? !!data.cross_group_retry : false,
-    route_overrides: routeOverrides,
   }
+  if (routeOverrides !== undefined) {
+    payload.route_overrides = routeOverrides
+  }
+  return payload
 }
 
 /**

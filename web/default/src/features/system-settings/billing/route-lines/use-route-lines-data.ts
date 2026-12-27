@@ -102,7 +102,10 @@ export function useRouteLinesData(options: { channelsEnabled: boolean }) {
     mutationFn: (payload: RouteLinePayload) => createRouteLine(payload),
     onSuccess: async () => {
       toast.success(t('Route line created successfully'))
-      await invalidateLines()
+      await Promise.all([
+        invalidateLines(),
+        queryClient.invalidateQueries({ queryKey: ['user-route-access'] }),
+      ])
     },
     onError: (err: unknown) => {
       toast.error(getApiErrorMessage(err, t('Failed to create route line')))
@@ -114,7 +117,11 @@ export function useRouteLinesData(options: { channelsEnabled: boolean }) {
       updateRouteLine(id, payload),
     onSuccess: async () => {
       toast.success(t('Route line updated successfully'))
-      await invalidateSlotsAndLines()
+      await Promise.all([
+        invalidateSlotsAndLines(),
+        queryClient.invalidateQueries({ queryKey: ['route-line-access'] }),
+        queryClient.invalidateQueries({ queryKey: ['user-route-access'] }),
+      ])
     },
     onError: (err: unknown) => {
       toast.error(getApiErrorMessage(err, t('Failed to update route line')))

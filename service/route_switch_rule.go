@@ -16,7 +16,7 @@ import (
 
 // Resolve the original route slot first so an automatic override cannot capture
 // a model that would otherwise use a different slot and billing policy.
-func resolveRouteSwitchSelection(param *RetryParam, tokenId int, original model.EffectiveRouteLineSelection, lockedOnly bool) (*routeSwitchRequestSelection, []model.ChannelRouteBinding, error) {
+func resolveRouteSwitchSelection(param *RetryParam, tokenId int, original model.EffectiveRouteLineSelection, lockedOnly bool, checkAuthorized func(model.RouteLine) bool) (*routeSwitchRequestSelection, []model.ChannelRouteBinding, error) {
 	ctx, cancel := context.WithTimeout(param.Ctx.Request.Context(), 300*time.Millisecond)
 	defer cancel()
 	override, err := model.GetActiveRouteSwitchOverride(ctx, tokenId, original.Slot.Id, common.GetTimestamp())
@@ -34,6 +34,12 @@ func resolveRouteSwitchSelection(param *RetryParam, tokenId int, original model.
 	if err != nil || len(candidates) == 0 {
 		if override.LockOnSwitch {
 			return nil, nil, errors.New("锁定线路暂无可用渠道，请联系管理员")
+		}
+		return nil, nil, nil
+	}
+	if checkAuthorized != nil && !checkAuthorized(*line) {
+		if override.LockOnSwitch {
+			return nil, nil, errors.New("当前账号无权使用锁定线路，请联系管理员")
 		}
 		return nil, nil, nil
 	}
@@ -201,6 +207,7 @@ func routeSwitchRulesForAttempt(ctx context.Context, attempt RouteSwitchAttempt,
 }
 
 type RouteSwitchAttempt struct {
+	UserId                    int
 	TokenId                   int
 	ChannelId                 int
 	ChannelName               string
@@ -258,8 +265,32 @@ func TrackRouteSwitchAttempt(ctx context.Context, attempt RouteSwitchAttempt) er
 			err = nil
 		}
 		if rule.Mode == model.RouteSwitchAuto {
-			if len(candidates) > 0 {
-				record.Status = model.RouteSwitchActive
+			if len(candidates) > 0 && line != nil {
+				ownerId := attempt.UserId
+				if ownerId <= 0 {
+					if owners, ownerErr := model.ListTokenOwnerUserIds(0, []int{attempt.TokenId}); ownerErr == nil && len(owners) > 0 {
+						ownerId = owners[0]
+					}
+				}
+				authorized := true
+				if snapshots, snapErr := model.GetUserRouteLineAccessSnapshots(ownerId, []int{line.Id}); snapErr != nil {
+					err = snapErr
+				} else {
+					snap, ok := snapshots[line.Id]
+					if !ok {
+						snap = model.RouteLineAccessSnapshot{AccessMode: line.EffectiveAccessMode()}
+					}
+					if !model.IsActorAuthorizedForSnapshot(model.RouteLineAccessActor{UserId: ownerId, IsAdmin: false}, snap) {
+						authorized = ownerId > 0 && model.IsAdmin(ownerId)
+					}
+				}
+				if err == nil {
+					if authorized {
+						record.Status = model.RouteSwitchActive
+					} else {
+						record.Status, record.Reason = model.RouteSwitchSkipped, "route_access_denied"
+					}
+				}
 			} else {
 				record.Status, record.Reason = model.RouteSwitchSkipped, "route_unavailable"
 			}

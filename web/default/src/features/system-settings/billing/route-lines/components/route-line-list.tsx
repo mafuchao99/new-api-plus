@@ -26,6 +26,7 @@ import {
   Pencil,
   Plus,
   Route,
+  ShieldCheck,
   SlidersHorizontal,
   Star,
   Tags,
@@ -85,11 +86,17 @@ type RouteLineListProps = {
   isTogglingLine: boolean
 }
 
-function LineStatusDot(props: { enabled: boolean; visible: boolean }) {
+function LineStatusDot(props: {
+  enabled: boolean
+  visible: boolean
+  accessMode: RouteLine['accessMode']
+  allowedUserCount: number
+  deniedUserCount: number
+}) {
   const { t } = useTranslation()
 
   return (
-    <div className='flex items-center gap-2'>
+    <div className='flex flex-wrap items-center gap-1.5'>
       <span className='inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap'>
         <span
           className={cn(
@@ -113,6 +120,24 @@ function LineStatusDot(props: { enabled: boolean; visible: boolean }) {
         >
           <EyeOff className='size-3' aria-hidden='true' />
           {t('Hidden')}
+        </Badge>
+      )}
+      {props.accessMode === 'exclusive' && (
+        <Badge
+          variant='secondary'
+          className='h-5 gap-1 bg-violet-500/12 px-1.5 text-[11px] font-medium text-violet-700 dark:text-violet-300'
+        >
+          <ShieldCheck className='size-3' aria-hidden='true' />
+          {t('Exclusive ({{count}})', { count: props.allowedUserCount })}
+        </Badge>
+      )}
+      {props.accessMode === 'public' && props.deniedUserCount > 0 && (
+        <Badge
+          variant='outline'
+          className='h-5 gap-1 border-amber-500/35 px-1.5 text-[11px] font-normal text-amber-700 dark:text-amber-300'
+        >
+          <EyeOff className='size-3' aria-hidden='true' />
+          {t('Hidden for {{count}}', { count: props.deniedUserCount })}
         </Badge>
       )}
     </div>
@@ -292,6 +317,9 @@ function RouteLineRowItem(props: {
         <LineStatusDot
           enabled={props.line.enabled}
           visible={props.line.visible}
+          accessMode={props.line.accessMode}
+          allowedUserCount={props.line.allowedUserCount}
+          deniedUserCount={props.line.deniedUserCount}
         />
       </div>
 
@@ -341,6 +369,12 @@ function RouteLineRowItem(props: {
             >
               <Link2 className='size-3.5' />
               {t('Manage bindings')}
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onClick={() => props.onOpenDetail(props.line, 'access')}
+            >
+              <ShieldCheck className='size-3.5' />
+              {t('Access control')}
             </DropdownMenuItem>
             {canSetDefault && props.slot && (
               <>
@@ -766,6 +800,9 @@ export function RouteLineList(props: RouteLineListProps) {
                         <LineStatusDot
                           enabled={line.enabled}
                           visible={line.visible}
+                          accessMode={line.accessMode}
+                          allowedUserCount={line.allowedUserCount}
+                          deniedUserCount={line.deniedUserCount}
                         />
                       </TableCell>
                       <TableCell

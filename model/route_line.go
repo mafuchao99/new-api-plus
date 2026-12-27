@@ -19,7 +19,20 @@ const (
 	RouteLineSourceDefault   = "default"
 	RouteLineSourceCustom    = "custom"
 	RouteLineSourceAutomatic = "automatic"
+
+	RouteLineAccessModePublic    = "public"
+	RouteLineAccessModeExclusive = "exclusive"
+
+	RouteLineUserAccessAllow = "allow"
+	RouteLineUserAccessDeny  = "deny"
 )
+
+func NormalizeRouteLineAccessMode(mode string) string {
+	if strings.TrimSpace(strings.ToLower(mode)) == RouteLineAccessModeExclusive {
+		return RouteLineAccessModeExclusive
+	}
+	return RouteLineAccessModePublic
+}
 
 type RouteLine struct {
 	Id           int                   `json:"id"`
@@ -29,6 +42,7 @@ type RouteLine struct {
 	Description  string                `json:"description" gorm:"type:text"`
 	DefaultRatio *float64              `json:"default_ratio,omitempty"`
 	IsDefault    bool                  `json:"is_default"`
+	AccessMode   string                `json:"access_mode" gorm:"type:varchar(32)"`
 	Visible      bool                  `json:"visible"`
 	Enabled      bool                  `json:"enabled"`
 	Sort         int                   `json:"sort" gorm:"index"`
@@ -38,6 +52,10 @@ type RouteLine struct {
 	ModelPrices  []RouteLineModelPrice `json:"model_prices" gorm:"foreignKey:RouteLineId"`
 	Bindings     []ChannelRouteBinding `json:"bindings" gorm:"foreignKey:RouteLineId"`
 	Slot         *RouteSlot            `json:"slot,omitempty" gorm:"foreignKey:SlotId"`
+}
+
+func (l RouteLine) EffectiveAccessMode() string {
+	return NormalizeRouteLineAccessMode(l.AccessMode)
 }
 
 type RouteSlot struct {
@@ -91,6 +109,13 @@ type EffectiveRouteLineSelection struct {
 	Source string
 }
 
+type EffectiveRouteLinePlan struct {
+	TokenUserId       int
+	AllEnabledSlotIds []int
+	Selections        []EffectiveRouteLineSelection
+	UnselectedSlotIds []int
+}
+
 func ListRouteLines() ([]RouteLine, error) {
 	lines := make([]RouteLine, 0)
 	err := DB.
@@ -133,7 +158,12 @@ func ListRouteSlots() ([]RouteSlot, error) {
 	return slots, err
 }
 
-func ListEffectiveRouteLineSelections(tokenId int) ([]EffectiveRouteLineSelection, error) {
+func ResolveEffectiveRouteLinePlan(tokenId int) (*EffectiveRouteLinePlan, error) {
+	plan := &EffectiveRouteLinePlan{
+		AllEnabledSlotIds: make([]int, 0),
+		Selections:        make([]EffectiveRouteLineSelection, 0),
+		UnselectedSlotIds: make([]int, 0),
+	}
 	slots := make([]RouteSlot, 0)
 	if err := DB.
 		Where("enabled = ?", true).
@@ -143,7 +173,11 @@ func ListEffectiveRouteLineSelections(tokenId int) ([]EffectiveRouteLineSelectio
 		return nil, err
 	}
 	if len(slots) == 0 {
-		return []EffectiveRouteLineSelection{}, nil
+		return plan, nil
+	}
+	plan.AllEnabledSlotIds = make([]int, 0, len(slots))
+	for _, slot := range slots {
+		plan.AllEnabledSlotIds = append(plan.AllEnabledSlotIds, slot.Id)
 	}
 
 	overrides := make([]ApiKeyRouteOverride, 0)
@@ -162,10 +196,11 @@ func ListEffectiveRouteLineSelections(tokenId int) ([]EffectiveRouteLineSelectio
 	if tokenId > 0 {
 		var token Token
 		if err := DB.
-			Select([]string{"id", "route_locked", "locked_route_slot_id", "locked_route_line_id"}).
+			Select([]string{"id", "user_id", "route_locked", "locked_route_slot_id", "locked_route_line_id"}).
 			First(&token, "id = ?", tokenId).Error; err != nil {
 			return nil, err
 		}
+		plan.TokenUserId = token.UserId
 		if token.RouteLocked &&
 			token.LockedRouteSlotId != nil &&
 			token.LockedRouteLineId != nil &&
@@ -196,6 +231,7 @@ func ListEffectiveRouteLineSelections(tokenId int) ([]EffectiveRouteLineSelectio
 			lineId = *slot.DefaultRouteLineId
 		}
 		if lineId <= 0 {
+			plan.UnselectedSlotIds = append(plan.UnselectedSlotIds, slot.Id)
 			continue
 		}
 		lineIdBySlot[slot.Id] = lineId
@@ -207,7 +243,7 @@ func ListEffectiveRouteLineSelections(tokenId int) ([]EffectiveRouteLineSelectio
 		lineIds = append(lineIds, lineId)
 	}
 	if len(lineIds) == 0 {
-		return []EffectiveRouteLineSelection{}, nil
+		return plan, nil
 	}
 
 	lines := make([]RouteLine, 0, len(lineIds))
@@ -242,10 +278,15 @@ func ListEffectiveRouteLineSelections(tokenId int) ([]EffectiveRouteLineSelectio
 					},
 					Source: RouteLineSourceCustom,
 				})
+			} else {
+				plan.UnselectedSlotIds = append(plan.UnselectedSlotIds, slot.Id)
 			}
 			continue
 		}
 		if line.SlotId == nil || *line.SlotId != slot.Id {
+			if sourceBySlot[slot.Id] == RouteLineSourceDefault {
+				plan.UnselectedSlotIds = append(plan.UnselectedSlotIds, slot.Id)
+			}
 			continue
 		}
 		selections = append(selections, EffectiveRouteLineSelection{
@@ -254,7 +295,8 @@ func ListEffectiveRouteLineSelections(tokenId int) ([]EffectiveRouteLineSelectio
 			Source: sourceBySlot[slot.Id],
 		})
 	}
-	return selections, nil
+	plan.Selections = selections
+	return plan, nil
 }
 
 func ListEnabledRouteLinesBySlotIds(slotIds []int) ([]RouteLine, error) {
@@ -269,6 +311,62 @@ func ListEnabledRouteLinesBySlotIds(slotIds []int) ([]RouteLine, error) {
 		Order("id ASC").
 		Find(&lines).Error
 	return lines, err
+}
+
+func ListEnabledRouteLineBindingsForOwnership(routeLineIds []int) ([]ChannelRouteBinding, error) {
+	bindings := make([]ChannelRouteBinding, 0)
+	cleanIds := uniquePositiveInts(routeLineIds)
+	if len(cleanIds) == 0 {
+		return bindings, nil
+	}
+	for start := 0; start < len(cleanIds); start += routeLineAccessQueryChunkSize {
+		end := min(start+routeLineAccessQueryChunkSize, len(cleanIds))
+		chunk := make([]ChannelRouteBinding, 0)
+		if err := DB.
+			Preload("Channel", func(db *gorm.DB) *gorm.DB {
+				return db.Select("id", "models", "type", "status", "setting")
+			}).
+			Where("route_line_id IN ? AND enabled = ?", cleanIds[start:end], true).
+			Order("route_line_id ASC").
+			Order("id ASC").
+			Find(&chunk).Error; err != nil {
+			return nil, err
+		}
+		bindings = append(bindings, chunk...)
+	}
+	return bindings, nil
+}
+
+func GetRouteSlotsByIds(ids []int) (map[int]RouteSlot, error) {
+	result := make(map[int]RouteSlot)
+	cleanIds := uniquePositiveInts(ids)
+	if len(cleanIds) == 0 {
+		return result, nil
+	}
+	var slots []RouteSlot
+	if err := DB.Where("id IN ?", cleanIds).Find(&slots).Error; err != nil {
+		return nil, err
+	}
+	for _, slot := range slots {
+		result[slot.Id] = slot
+	}
+	return result, nil
+}
+
+func GetRouteLinesByIds(ids []int) (map[int]RouteLine, error) {
+	result := make(map[int]RouteLine)
+	cleanIds := uniquePositiveInts(ids)
+	if len(cleanIds) == 0 {
+		return result, nil
+	}
+	var lines []RouteLine
+	if err := DB.Where("id IN ?", cleanIds).Find(&lines).Error; err != nil {
+		return nil, err
+	}
+	for _, line := range lines {
+		result[line.Id] = line
+	}
+	return result, nil
 }
 
 func ListEnabledRouteLineBindings(routeLineIds []int) ([]ChannelRouteBinding, error) {
@@ -355,7 +453,18 @@ func SetRouteLineEnabled(id int, enabled bool) error {
 
 func UpdateRouteLine(line *RouteLine) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
+		var existing RouteLine
+		if err := lockForUpdate(tx).First(&existing, "id = ?", line.Id).Error; err != nil {
+			return err
+		}
+		line.AccessMode = NormalizeRouteLineAccessMode(line.AccessMode)
 		if err := tx.Save(line).Error; err != nil {
+			return err
+		}
+		expectedAccessType := RouteLineUserAccessTypeForMode(line.AccessMode)
+		if err := tx.
+			Where("route_line_id = ? AND access_type <> ?", line.Id, expectedAccessType).
+			Delete(&RouteLineUserAccess{}).Error; err != nil {
 			return err
 		}
 		query := tx.Model(&RouteSlot{}).Where("default_route_line_id = ?", line.Id)

@@ -87,6 +87,8 @@ function matchesStatusFilter(
       return !line.enabled
     case 'hidden':
       return !line.visible
+    case 'exclusive':
+      return line.accessMode === 'exclusive'
     default:
       return true
   }
@@ -181,6 +183,9 @@ export function RouteLinesSection() {
   const enabledLineCount = sortedLines.filter((line) => line.enabled).length
   const disabledLineCount = sortedLines.length - enabledLineCount
   const hiddenLineCount = sortedLines.filter((line) => !line.visible).length
+  const exclusiveLineCount = sortedLines.filter(
+    (line) => line.accessMode === 'exclusive'
+  ).length
   const modelPriceCount = sortedLines.reduce(
     (sum, line) => sum + line.modelPrices.length,
     0
@@ -306,6 +311,7 @@ export function RouteLinesSection() {
     { value: 'enabled', label: t('Enabled'), count: enabledLineCount },
     { value: 'disabled', label: t('Disabled'), count: disabledLineCount },
     { value: 'hidden', label: t('Hidden'), count: hiddenLineCount },
+    { value: 'exclusive', label: t('Exclusive'), count: exclusiveLineCount },
   ]
 
   return (

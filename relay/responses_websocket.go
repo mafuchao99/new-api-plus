@@ -296,6 +296,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			return apiErr
 		}
 		if err := service.TrackRouteSwitchAttempt(c.Request.Context(), service.RouteSwitchAttempt{
+			UserId:                    info.UserId,
 			TokenId:                   info.TokenId,
 			ChannelId:                 s.lockedChannelID,
 			ChannelName:               common.GetContextKeyString(c, appconstant.ContextKeyChannelName),
@@ -345,6 +346,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			info.RetryIndex = retryParam.GetRetry()
 			if firstAttemptOnChannel {
 				if err := service.TrackRouteSwitchAttempt(c.Request.Context(), service.RouteSwitchAttempt{
+					UserId:                    info.UserId,
 					TokenId:                   info.TokenId,
 					ChannelId:                 channel.Id,
 					ChannelName:               channel.Name,

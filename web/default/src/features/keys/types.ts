@@ -211,7 +211,7 @@ export interface ApiKeyFormData {
   allow_ips: string
   group: string
   cross_group_retry: boolean
-  route_overrides: Array<{
+  route_overrides?: Array<{
     route_slot_id: number
     route_line_id: number
   }>

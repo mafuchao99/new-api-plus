@@ -153,6 +153,7 @@ export function ApiKeysMutateDrawer({
   const [slotRouteOverrides, setSlotRouteOverrides] = useState<
     Record<string, string>
   >({})
+  const [routePolicyDirty, setRoutePolicyDirty] = useState(false)
   const [lockedRoutes, setLockedRoutes] = useState<ApiKeyEffectiveRouteLine[]>(
     []
   )
@@ -289,6 +290,7 @@ export function ApiKeysMutateDrawer({
               routeOverrides.length > 0 ? 'custom' : 'follow_default'
             )
             setSlotRouteOverrides(overrides)
+            setRoutePolicyDirty(false)
             setLockedRoutes(
               result.data.effective_route_lines?.filter(
                 (route) => route.is_locked
@@ -303,6 +305,7 @@ export function ApiKeysMutateDrawer({
       form.reset(getApiKeyFormDefaultValues())
       setRoutePolicyMode('follow_default')
       setSlotRouteOverrides({})
+      setRoutePolicyDirty(false)
       setLockedRoutes([])
     }
     return () => {
@@ -351,9 +354,11 @@ export function ApiKeysMutateDrawer({
   const onSubmit = async (data: ApiKeyFormValues) => {
     setIsSubmitting(true)
     try {
+      const routeOverridesPayload =
+        isUpdate && !routePolicyDirty ? undefined : getRouteOverridePayload()
       const basePayload = transformFormDataToPayload(
         data,
-        getRouteOverridePayload()
+        routeOverridesPayload
       )
 
       if (isUpdate && currentRow) {
@@ -439,15 +444,17 @@ export function ApiKeysMutateDrawer({
     : t('Enter quota in {{currency}}', { currency: currencyLabel })
   const selectedGroup = form.watch('group')
   const unlimitedQuota = form.watch('unlimited_quota')
+  const getDefaultRouteLine = (slot: ApiKeyRouteSlotPreviewOption) => {
+    if (!slot.defaultLineId) return undefined
+    return slot.routeLines.find((line) => line.id === slot.defaultLineId)
+  }
+
   const getEffectiveRouteLine = (slot: ApiKeyRouteSlotPreviewOption) => {
     const selectedLineId =
       routePolicyMode === 'custom' ? slotRouteOverrides[slot.id] : undefined
     return (
       slot.routeLines.find((line) => line.id === selectedLineId) ??
-      (slot.defaultLineId
-        ? slot.routeLines.find((line) => line.id === slot.defaultLineId)
-        : undefined) ??
-      slot.routeLines[0]
+      getDefaultRouteLine(slot)
     )
   }
 
@@ -474,6 +481,7 @@ export function ApiKeysMutateDrawer({
     slotId: string,
     value: string | null
   ) => {
+    setRoutePolicyDirty(true)
     setSlotRouteOverrides((overrides) => {
       const next = { ...overrides }
       if (!value || value === 'follow_default') {
@@ -699,7 +707,10 @@ export function ApiKeysMutateDrawer({
                         : 'ghost'
                     }
                     className='h-8'
-                    onClick={() => setRoutePolicyMode('follow_default')}
+                    onClick={() => {
+                      setRoutePolicyDirty(true)
+                      setRoutePolicyMode('follow_default')
+                    }}
                   >
                     {t('Follow default strategy')}
                   </Button>
@@ -709,7 +720,10 @@ export function ApiKeysMutateDrawer({
                       routePolicyMode === 'custom' ? 'secondary' : 'ghost'
                     }
                     className='h-8'
-                    onClick={() => setRoutePolicyMode('custom')}
+                    onClick={() => {
+                      setRoutePolicyDirty(true)
+                      setRoutePolicyMode('custom')
+                    }}
                   >
                     {t('Custom routes')}
                   </Button>
@@ -811,12 +825,12 @@ export function ApiKeysMutateDrawer({
                                       {t('Follow default route')}
                                     </span>
                                     <span className='text-muted-foreground truncate text-xs'>
-                                      {getEffectiveRouteLine(slot)?.name ??
+                                      {getDefaultRouteLine(slot)?.name ??
                                         t('No route line')}
                                     </span>
                                     <span className='text-muted-foreground font-mono text-xs'>
                                       {getRouteLineBillingLabel(
-                                        getEffectiveRouteLine(slot)
+                                        getDefaultRouteLine(slot)
                                       )}
                                     </span>
                                   </SelectItem>

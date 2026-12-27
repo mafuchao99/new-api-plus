@@ -27,7 +27,12 @@ type unavailableCustomRouteLine struct {
 	bindings  []model.ChannelRouteBinding
 }
 
-const routeSwitchRequestSelectionKey = "route_switch_request_selection"
+const routeLineRequestSelectionKey = "route_line_request_selection"
+
+type routeLinePinnedSelection struct {
+	selection       model.EffectiveRouteLineSelection
+	sourceChannelId int
+}
 
 type routeSwitchRequestSelection struct {
 	selection       model.EffectiveRouteLineSelection
@@ -54,8 +59,15 @@ func GetRouteLineSatisfiedChannel(param *RetryParam) (*model.Channel, *model.Eff
 		return nil, nil, true, err
 	}
 	setRouteLineContext(param.Ctx, selected.selection)
+	sourceChannelId := 0
 	if automatic != nil {
-		param.Ctx.Set(routeSwitchRequestSelectionKey, *automatic)
+		sourceChannelId = automatic.sourceChannelId
+	}
+	if existing, ok := param.Ctx.Get(routeLineRequestSelectionKey); !ok || existing == nil {
+		param.Ctx.Set(routeLineRequestSelectionKey, routeLinePinnedSelection{
+			selection:       selected.selection,
+			sourceChannelId: sourceChannelId,
+		})
 	}
 	return channel, &selected.selection, true, nil
 }
@@ -104,32 +116,118 @@ func resolveEffectiveRouteLine(param *RetryParam) (*routeLineMatchedChannels, *r
 	}
 
 	tokenId := common.GetContextKeyInt(param.Ctx, constant.ContextKeyTokenId)
-	if tokenId <= 0 {
+	userId := common.GetContextKeyInt(param.Ctx, constant.ContextKeyUserId)
+	if tokenId <= 0 && userId <= 0 {
 		return nil, nil, false, nil
 	}
 
-	cachedSwitch, switchChecked := param.Ctx.Get(routeSwitchRequestSelectionKey)
-	if chosen, ok := cachedSwitch.(routeSwitchRequestSelection); ok {
-		// The middleware selected and priced this line before the first attempt.
-		// Retries may change channels, but must preserve its billing line.
-		bindings, err := model.ListEnabledRouteLineBindings([]int{chosen.selection.Line.Id})
+	makeAdminChecker := func(uid int) func(model.RouteLine, map[int]model.RouteLineAccessSnapshot) bool {
+		isAdminKnown := false
+		isAdmin := false
+		return func(line model.RouteLine, snapshots map[int]model.RouteLineAccessSnapshot) bool {
+			snap, hasSnap := snapshots[line.Id]
+			if !hasSnap {
+				snap = model.RouteLineAccessSnapshot{AccessMode: line.EffectiveAccessMode()}
+			}
+			if isAdminKnown {
+				return model.IsActorAuthorizedForSnapshot(model.RouteLineAccessActor{UserId: uid, IsAdmin: isAdmin}, snap)
+			}
+			if model.IsActorAuthorizedForSnapshot(model.RouteLineAccessActor{UserId: uid, IsAdmin: false}, snap) {
+				return true
+			}
+			if uid <= 0 {
+				return false
+			}
+			isAdmin = model.IsAdmin(uid)
+			isAdminKnown = true
+			return isAdmin
+		}
+	}
+
+	cachedPinned, switchChecked := param.Ctx.Get(routeLineRequestSelectionKey)
+	if pinned, ok := cachedPinned.(routeLinePinnedSelection); ok {
+		// Revalidate the pinned billing line on retry instead of re-resolving
+		// to another line whose pricing would disagree with pre-consumption.
+		liveLine, err := model.GetRouteLineById(pinned.selection.Line.Id)
+		if err != nil {
+			return &routeLineMatchedChannels{selection: pinned.selection}, nil, true, errors.New("所选线路已失效，请联系管理员或切换线路")
+		}
+		if !liveLine.Enabled {
+			return &routeLineMatchedChannels{selection: pinned.selection}, nil, true, fmt.Errorf("所选线路「%s」已关闭，请联系管理员或在 API 密钥中切换线路", liveLine.Name)
+		}
+		retryUid := userId
+		if retryUid <= 0 && tokenId > 0 {
+			if owners, ownerErr := model.ListTokenOwnerUserIds(0, []int{tokenId}); ownerErr == nil && len(owners) > 0 {
+				retryUid = owners[0]
+			}
+		}
+		snapshots, err := model.GetUserRouteLineAccessSnapshots(retryUid, []int{liveLine.Id})
+		if err != nil {
+			return &routeLineMatchedChannels{selection: pinned.selection}, nil, true, err
+		}
+		checkPinnedAuth := makeAdminChecker(retryUid)
+		if !checkPinnedAuth(*liveLine, snapshots) {
+			return &routeLineMatchedChannels{selection: pinned.selection}, nil, true, errors.New("当前账号无权使用所选线路，请联系管理员或在 API 密钥中切换线路")
+		}
+		bindings, err := model.ListEnabledRouteLineBindings([]int{pinned.selection.Line.Id})
 		if err != nil {
 			return nil, nil, true, err
 		}
-		candidates := routeSwitchTargetBindings(bindings, chosen.sourceChannelId, param.ModelName, param.RequestPath, param.RequireResponsesWebSocket)
-		return &routeLineMatchedChannels{selection: chosen.selection, bindings: candidates}, nil, true, nil
+		var candidates []model.ChannelRouteBinding
+		if pinned.sourceChannelId > 0 {
+			candidates = routeSwitchTargetBindings(bindings, pinned.sourceChannelId, param.ModelName, param.RequestPath, param.RequireResponsesWebSocket)
+		} else {
+			candidates = filterRouteLineBindings(bindings, param.ModelName, param.RequestPath, param.RequireResponsesWebSocket)
+		}
+		return &routeLineMatchedChannels{selection: pinned.selection, bindings: candidates}, nil, true, nil
 	}
 	if !switchChecked {
-		param.Ctx.Set(routeSwitchRequestSelectionKey, nil)
+		param.Ctx.Set(routeLineRequestSelectionKey, nil)
 	}
 
 	// 核心规则：
-	// 1. 先按 API key 计算每个槽位最终生效的线路。
+	// 1. 先按 API key（或 Playground 的用户会话）计算每个槽位最终生效的线路。
 	// 2. 一个槽位最多只产出一条线路：有覆盖用覆盖，没有覆盖才用槽位默认。
-	// 3. 再用这些最终线路去匹配当前请求模型，命中后才进入线路渠道池。
-	selections, err := model.ListEffectiveRouteLineSelections(tokenId)
+	// 3. 在同一数据库快照中读取线路访问模式与用户权限，结合管理员豁免过滤可用线路。
+	plan, err := model.ResolveEffectiveRouteLinePlan(tokenId)
 	if err != nil {
 		return nil, nil, false, err
+	}
+	selections := plan.Selections
+
+	if userId <= 0 {
+		userId = plan.TokenUserId
+	}
+
+	// Fast path: when there are no enabled route slots at all, skip ACL queries.
+	if len(plan.AllEnabledSlotIds) == 0 && len(selections) == 0 {
+		if tokenId > 0 && !switchChecked {
+			snapshots, snapErr := model.GetUserRouteLineAccessSnapshots(userId, nil)
+			if snapErr != nil {
+				return nil, nil, false, snapErr
+			}
+			checkAuth := makeAdminChecker(userId)
+			automatic, bindings, lockErr := resolveLockedRouteSwitchFallback(param, tokenId, func(line model.RouteLine) bool {
+				return checkAuth(line, snapshots)
+			})
+			if lockErr != nil {
+				return nil, nil, true, lockErr
+			}
+			if automatic != nil {
+				return &routeLineMatchedChannels{selection: automatic.selection, bindings: bindings}, automatic, true, nil
+			}
+		}
+		return nil, nil, false, nil
+	}
+
+	// Single LEFT JOIN snapshot avoids observing stale access_mode + deleted deny rows concurrently.
+	accessSnapshots, err := model.GetUserRouteLineAccessSnapshots(userId, nil)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	rawCheckAuth := makeAdminChecker(userId)
+	checkAuthorized := func(line model.RouteLine) bool {
+		return rawCheckAuth(line, accessSnapshots)
 	}
 
 	routeLineIds := make([]int, 0, len(selections))
@@ -152,9 +250,25 @@ func resolveEffectiveRouteLine(param *RetryParam) (*routeLineMatchedChannels, *r
 
 	matchedLines := make([]routeLineMatchedChannels, 0, len(selections))
 	unavailableCustomLines := make([]unavailableCustomRouteLine, 0)
+	deniedCustomLines := make([]unavailableCustomRouteLine, 0)
+	deniedDefaultLines := make([]unavailableCustomRouteLine, 0)
 	var unavailableDefaults []model.EffectiveRouteLineSelection
 	for _, selection := range selections {
 		lineBindings := bindingsByLine[selection.Line.Id]
+		if !checkAuthorized(selection.Line) {
+			if selection.Source == model.RouteLineSourceCustom {
+				deniedCustomLines = append(deniedCustomLines, unavailableCustomRouteLine{
+					selection: selection,
+					bindings:  lineBindings,
+				})
+			} else if selection.Line.Enabled {
+				deniedDefaultLines = append(deniedDefaultLines, unavailableCustomRouteLine{
+					selection: selection,
+					bindings:  lineBindings,
+				})
+			}
+			continue
+		}
 		if selection.Line.Enabled {
 			candidates := filterRouteLineBindings(lineBindings, param.ModelName, param.RequestPath, param.RequireResponsesWebSocket)
 			if len(candidates) > 0 {
@@ -176,6 +290,14 @@ func resolveEffectiveRouteLine(param *RetryParam) (*routeLineMatchedChannels, *r
 		}
 	}
 
+	deniedCustomSelection, err := findUnavailableCustomRouteLineForModel(deniedCustomLines, param.ModelName, param.RequestPath)
+	if err != nil {
+		return nil, nil, true, err
+	}
+	if deniedCustomSelection != nil {
+		return &routeLineMatchedChannels{selection: *deniedCustomSelection}, nil, true, errors.New("当前账号无权使用所选线路，请联系管理员或在 API 密钥中切换线路")
+	}
+
 	failedSelection, err := findUnavailableCustomRouteLineForModel(unavailableCustomLines, param.ModelName, param.RequestPath)
 	if err != nil {
 		return nil, nil, true, err
@@ -190,9 +312,9 @@ func resolveEffectiveRouteLine(param *RetryParam) (*routeLineMatchedChannels, *r
 		if failedSelection != nil {
 			fallbacks = []model.EffectiveRouteLineSelection{*failedSelection}
 		}
-		if !switchChecked {
+		if tokenId > 0 && !switchChecked {
 			for _, original := range fallbacks {
-				automatic, bindings, err = resolveRouteSwitchSelection(param, tokenId, original, true)
+				automatic, bindings, err = resolveRouteSwitchSelection(param, tokenId, original, true, checkAuthorized)
 				if err != nil {
 					return &routeLineMatchedChannels{selection: original}, nil, true, err
 				}
@@ -204,7 +326,7 @@ func resolveEffectiveRouteLine(param *RetryParam) (*routeLineMatchedChannels, *r
 			// removed or cleared as slot default), keep the lock effective using the
 			// slot's and locked target line's own model ownership.
 			if automatic == nil && failedSelection == nil {
-				automatic, bindings, err = resolveLockedRouteSwitchFallback(param, tokenId)
+				automatic, bindings, err = resolveLockedRouteSwitchFallback(param, tokenId, checkAuthorized)
 				if err != nil {
 					return nil, nil, true, err
 				}
@@ -213,6 +335,23 @@ func resolveEffectiveRouteLine(param *RetryParam) (*routeLineMatchedChannels, *r
 		if automatic == nil {
 			if failedSelection != nil {
 				return &routeLineMatchedChannels{selection: *failedSelection}, nil, true, fmt.Errorf("所选线路「%s」暂无可用渠道或线路已关闭，请联系管理员或在 API 密钥中切换线路", failedSelection.Line.Name)
+			}
+			// Prevent unauthorized users from falling back to the legacy channel pool
+			// when the requested model belongs to a slot whose default line or any
+			// sibling exclusive/denied line they are not allowed to access.
+			deniedDefaultSelection, err := findUnavailableCustomRouteLineForModel(deniedDefaultLines, param.ModelName, param.RequestPath)
+			if err != nil {
+				return nil, nil, true, err
+			}
+			if deniedDefaultSelection != nil {
+				return nil, nil, true, errors.New("当前账号无权访问该模型对应的线路，请联系管理员")
+			}
+			unauthorizedSlotClaim, err := hasUnauthorizedRouteSlotModelClaim(plan.AllEnabledSlotIds, param.ModelName, param.RequestPath, checkAuthorized)
+			if err != nil {
+				return nil, nil, true, err
+			}
+			if unauthorizedSlotClaim {
+				return nil, nil, true, errors.New("当前账号无权访问该模型对应的线路，请联系管理员")
 			}
 			return nil, nil, false, nil
 		}
@@ -227,8 +366,8 @@ func resolveEffectiveRouteLine(param *RetryParam) (*routeLineMatchedChannels, *r
 				selected.selection.Line.Name,
 			))
 		}
-		if !switchChecked {
-			automatic, bindings, err = resolveRouteSwitchSelection(param, tokenId, selected.selection, false)
+		if tokenId > 0 && !switchChecked {
+			automatic, bindings, err = resolveRouteSwitchSelection(param, tokenId, selected.selection, false, checkAuthorized)
 			if err != nil {
 				return &routeLineMatchedChannels{selection: selected.selection}, nil, true, err
 			}
@@ -241,7 +380,7 @@ func resolveEffectiveRouteLine(param *RetryParam) (*routeLineMatchedChannels, *r
 	return &selected, automatic, true, nil
 }
 
-func resolveLockedRouteSwitchFallback(param *RetryParam, tokenId int) (*routeSwitchRequestSelection, []model.ChannelRouteBinding, error) {
+func resolveLockedRouteSwitchFallback(param *RetryParam, tokenId int, checkAuthorized func(model.RouteLine) bool) (*routeSwitchRequestSelection, []model.ChannelRouteBinding, error) {
 	locks, err := model.ListActiveRouteSwitchLocks([]int{tokenId})
 	if err != nil {
 		return nil, nil, fmt.Errorf("读取令牌线路锁定状态失败: %w", err)
@@ -297,6 +436,9 @@ func resolveLockedRouteSwitchFallback(param *RetryParam, tokenId int) (*routeSwi
 			routeLineModelPricesClaimModel(targetLine.ModelPrices, param.ModelName)
 		if !claimsModel {
 			continue
+		}
+		if checkAuthorized != nil && !checkAuthorized(*targetLine) {
+			return nil, nil, errors.New("当前账号无权使用锁定线路，请联系管理员")
 		}
 		var candidates []model.ChannelRouteBinding
 		if targetLine.Enabled {
@@ -398,7 +540,7 @@ func routeSlotModelClaims(slotIds []int, modelName string, requestPath string) (
 		lineById[line.Id] = line
 	}
 
-	bindings, err := model.ListEnabledRouteLineBindings(lineIds)
+	bindings, err := model.ListEnabledRouteLineBindingsForOwnership(lineIds)
 	if err != nil {
 		return nil, err
 	}
@@ -417,6 +559,48 @@ func routeSlotModelClaims(slotIds []int, modelName string, requestPath string) (
 		}
 	}
 	return claims, nil
+}
+
+func hasUnauthorizedRouteSlotModelClaim(slotIds []int, modelName string, requestPath string, checkAuthorized func(model.RouteLine) bool) (bool, error) {
+	if len(slotIds) == 0 || checkAuthorized == nil {
+		return false, nil
+	}
+	lines, err := model.ListEnabledRouteLinesBySlotIds(slotIds)
+	if err != nil {
+		return false, err
+	}
+	if len(lines) == 0 {
+		return false, nil
+	}
+
+	lineIds := make([]int, 0, len(lines))
+	for _, line := range lines {
+		lineIds = append(lineIds, line.Id)
+	}
+	bindings, err := model.ListEnabledRouteLineBindingsForOwnership(lineIds)
+	if err != nil {
+		return false, err
+	}
+	bindingsByLine := make(map[int][]model.ChannelRouteBinding, len(lineIds))
+	for _, binding := range bindings {
+		bindingsByLine[binding.RouteLineId] = append(bindingsByLine[binding.RouteLineId], binding)
+	}
+
+	hasAuthorizedClaim := false
+	hasUnauthorizedClaim := false
+	for _, line := range lines {
+		claims := routeLineModelPricesClaimModel(line.ModelPrices, modelName) ||
+			routeLineBindingsClaimModel(bindingsByLine[line.Id], modelName, requestPath)
+		if !claims {
+			continue
+		}
+		if checkAuthorized(line) {
+			hasAuthorizedClaim = true
+		} else {
+			hasUnauthorizedClaim = true
+		}
+	}
+	return hasUnauthorizedClaim && !hasAuthorizedClaim, nil
 }
 
 func routeLineBindingsClaimModel(bindings []model.ChannelRouteBinding, modelName string, requestPath string) bool {

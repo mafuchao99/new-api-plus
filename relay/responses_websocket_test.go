@@ -332,7 +332,7 @@ func TestResponsesWebSocketRouteLineRevocationAndRetryPricing(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(
 		&model.Channel{}, &model.Ability{}, &model.User{}, &model.Token{}, &model.UserSubscription{},
-		&model.Log{}, &model.QuotaData{}, &model.RouteSlot{}, &model.RouteLine{},
+		&model.Log{}, &model.QuotaData{}, &model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineUserAccess{},
 		&model.ChannelRouteBinding{}, &model.RouteLineModelPrice{}, &model.ApiKeyRouteOverride{},
 		&model.RouteSwitchOverride{}, &model.RouteSwitchRule{}, &model.UserRouteRatio{}, &model.UserRouteRatioMeta{},
 	))
@@ -468,10 +468,38 @@ func TestResponsesWebSocketRouteLineRevocationAndRetryPricing(t *testing.T) {
 	require.NoError(t, db.First(&userAfterTurn1, 2).Error)
 	assert.Equal(t, 90000, userAfterTurn1.Quota, "Turn 1 must charge route-line price (10000)")
 
-	// Revoke channel binding on the route line; Turn 2 must fail with 403 and charge 0.
+	// Revoke exclusive access grant on the route line; Turn 2 must fail and charge 0.
+	require.NoError(t, db.Model(line).Update("access_mode", model.RouteLineAccessModeExclusive).Error)
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"rl_acl","model":"gpt-5","input":"turn acl"}`)))
+	_, aclErrMsg, err := client.ReadMessage()
+	require.NoError(t, err)
+	var wsAclErr responsesWSErrorEvent
+	require.NoError(t, common.Unmarshal(aclErrMsg, &wsAclErr))
+	assert.Equal(t, "error", wsAclErr.Type)
+	assert.Equal(t, http.StatusForbidden, wsAclErr.Status)
+
+	var userAfterAclRevoke model.User
+	require.NoError(t, db.First(&userAfterAclRevoke, 2).Error)
+	assert.Equal(t, 90000, userAfterAclRevoke.Quota, "Rejected Turn after ACL revocation must not deduct quota")
+
+	// Restore public access, open a fresh WebSocket session, establish Turn 1, then revoke channel binding.
+	require.NoError(t, db.Model(line).Update("access_mode", model.RouteLineAccessModePublic).Error)
+	client2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	require.NoError(t, err)
+	defer client2.Close()
+	require.NoError(t, client2.SetReadDeadline(time.Now().Add(5*time.Second)))
+
+	require.NoError(t, client2.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"rl1b","model":"gpt-5","input":"turn 1b"}`)))
+	_, msg, err = client2.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(msg), `"response.created"`)
+	_, doneMsg, err = client2.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(doneMsg), `"response.completed"`)
+
 	require.NoError(t, db.Model(binding).Update("enabled", false).Error)
-	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"rl2","model":"gpt-5","input":"turn 2"}`)))
-	_, errMsg, err := client.ReadMessage()
+	require.NoError(t, client2.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"rl2","model":"gpt-5","input":"turn 2"}`)))
+	_, errMsg, err := client2.ReadMessage()
 	require.NoError(t, err)
 	var wsErr responsesWSErrorEvent
 	require.NoError(t, common.Unmarshal(errMsg, &wsErr))
@@ -480,5 +508,5 @@ func TestResponsesWebSocketRouteLineRevocationAndRetryPricing(t *testing.T) {
 
 	var userAfterTurn2 model.User
 	require.NoError(t, db.First(&userAfterTurn2, 2).Error)
-	assert.Equal(t, 90000, userAfterTurn2.Quota, "Rejected Turn 2 must not deduct quota")
+	assert.Equal(t, 80000, userAfterTurn2.Quota, "Rejected Turn 2 must not deduct quota")
 }

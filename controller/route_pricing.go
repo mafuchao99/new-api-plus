@@ -102,26 +102,41 @@ func GetRoutePricing(c *gin.Context) {
 		return
 	}
 
-	var userProfile *model.UserRouteRatioProfile
-	if rawUserId, exists := c.Get("id"); exists {
-		if userId, ok := rawUserId.(int); ok && userId > 0 {
-			profile, profileErr := model.GetUserRouteRatioProfile(userId)
-			if profileErr != nil {
-				common.ApiError(c, profileErr)
-				return
-			}
-			userProfile = profile
-		}
+	actor, accessSnapshots, err := resolveRequestRouteLineActor(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
 	}
 
-	common.ApiSuccess(c, buildRoutePricingResponseWithUserRatios(pricings, model.GetVendors(), lines, userProfile))
+	var userProfile *model.UserRouteRatioProfile
+	if actor.UserId > 0 {
+		profile, profileErr := model.GetUserRouteRatioProfile(actor.UserId)
+		if profileErr != nil {
+			common.ApiError(c, profileErr)
+			return
+		}
+		userProfile = profile
+	}
+
+	common.ApiSuccess(c, buildRoutePricingResponseWithAccess(pricings, model.GetVendors(), lines, userProfile, actor, accessSnapshots))
 }
 
 func buildRoutePricingResponse(pricings []model.Pricing, vendors []model.PricingVendor, lines []model.RouteLine) routePricingResponseDTO {
-	return buildRoutePricingResponseWithUserRatios(pricings, vendors, lines, nil)
+	return buildRoutePricingResponseWithAccess(pricings, vendors, lines, nil, model.RouteLineAccessActor{}, nil)
 }
 
 func buildRoutePricingResponseWithUserRatios(pricings []model.Pricing, vendors []model.PricingVendor, lines []model.RouteLine, userProfile *model.UserRouteRatioProfile) routePricingResponseDTO {
+	return buildRoutePricingResponseWithAccess(pricings, vendors, lines, userProfile, model.RouteLineAccessActor{}, nil)
+}
+
+func buildRoutePricingResponseWithAccess(
+	pricings []model.Pricing,
+	vendors []model.PricingVendor,
+	lines []model.RouteLine,
+	userProfile *model.UserRouteRatioProfile,
+	actor model.RouteLineAccessActor,
+	accessSnapshots map[int]model.RouteLineAccessSnapshot,
+) routePricingResponseDTO {
 	vendorById := make(map[int]model.PricingVendor, len(vendors))
 	for _, vendor := range vendors {
 		vendorById[vendor.ID] = vendor
@@ -137,7 +152,7 @@ func buildRoutePricingResponseWithUserRatios(pricings []model.Pricing, vendors [
 	anyLineUsedGlobalDiscount := false
 
 	for _, line := range lines {
-		if !isPublicRouteLine(line) {
+		if !model.CanActorSeeRouteLineWithSnapshot(actor, line, accessSnapshots) {
 			continue
 		}
 

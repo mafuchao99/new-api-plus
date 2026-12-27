@@ -25,11 +25,15 @@ import type {
   ApiRouteSlot,
   ChannelOption,
   RouteLine,
+  RouteLineAccessConfig,
+  RouteLineAccessMode,
+  RouteLineAccessUser,
   RouteLinePayload,
   RouteSlot,
   RouteSlotPayload,
   SaveBindingPayload,
   SaveModelPricePayload,
+  SaveRouteLineAccessPayload,
 } from './types'
 
 type RouteLinesResponse = {
@@ -70,6 +74,17 @@ type ChannelsResponse = {
   }
 }
 
+type RouteLineAccessResponse = {
+  success: boolean
+  message?: string
+  data?: {
+    route_line_id: number
+    access_mode: RouteLineAccessMode
+    access_type: 'allow' | 'deny'
+    users?: RouteLineAccessUser[]
+  }
+}
+
 type ApiMutationResponse = {
   success: boolean
   message?: string
@@ -103,6 +118,9 @@ function normalizeRouteLine(line: ApiRouteLine): RouteLine {
     name: line.name,
     description: line.description,
     defaultRatio: line.default_ratio ?? 1,
+    accessMode: line.access_mode === 'exclusive' ? 'exclusive' : 'public',
+    allowedUserCount: line.allowed_user_count ?? 0,
+    deniedUserCount: line.denied_user_count ?? 0,
     visible: line.visible,
     enabled: line.enabled,
     sort: line.sort,
@@ -313,4 +331,48 @@ export async function fetchChannels(
     throw new Error(res.data?.message || 'Request failed')
   }
   return res.data.data?.items ?? []
+}
+
+export async function fetchRouteLineAccess(
+  routeLineId: number,
+  signal?: AbortSignal
+): Promise<RouteLineAccessConfig> {
+  const res = await api.get<RouteLineAccessResponse>(
+    `/api/route-lines/${routeLineId}/access`,
+    {
+      signal,
+      ...silentConfig,
+    }
+  )
+  if (!res.data?.success || !res.data.data) {
+    throw new Error(res.data?.message || 'Request failed')
+  }
+  return {
+    routeLineId: res.data.data.route_line_id,
+    accessMode:
+      res.data.data.access_mode === 'exclusive' ? 'exclusive' : 'public',
+    accessType: res.data.data.access_type === 'allow' ? 'allow' : 'deny',
+    users: res.data.data.users ?? [],
+  }
+}
+
+export async function updateRouteLineAccess(
+  routeLineId: number,
+  payload: SaveRouteLineAccessPayload
+): Promise<RouteLineAccessConfig> {
+  const res = await api.put<RouteLineAccessResponse>(
+    `/api/route-lines/${routeLineId}/access`,
+    payload,
+    silentConfig
+  )
+  if (!res.data?.success || !res.data.data) {
+    throw new Error(res.data?.message || 'Request failed')
+  }
+  return {
+    routeLineId: res.data.data.route_line_id,
+    accessMode:
+      res.data.data.access_mode === 'exclusive' ? 'exclusive' : 'public',
+    accessType: res.data.data.access_type === 'allow' ? 'allow' : 'deny',
+    users: res.data.data.users ?? [],
+  }
 }

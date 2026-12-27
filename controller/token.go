@@ -49,9 +49,9 @@ type tokenSaveRequest struct {
 	ModelLimitsEnabled bool                        `json:"model_limits_enabled"`
 	ModelLimits        string                      `json:"model_limits"`
 	AllowIps           *string                     `json:"allow_ips"`
-	Group              string                      `json:"group"`
-	CrossGroupRetry    bool                        `json:"cross_group_retry"`
-	RouteOverrides     []tokenRouteOverrideRequest `json:"route_overrides"`
+	Group              string                       `json:"group"`
+	CrossGroupRetry    bool                         `json:"cross_group_retry"`
+	RouteOverrides     *[]tokenRouteOverrideRequest `json:"route_overrides"`
 }
 
 const adminLockedRouteMessage = "该密钥已被管理员锁定，不可切换，有问题联系管理员"
@@ -244,7 +244,11 @@ func AddToken(c *gin.Context) {
 	if !ensureUserTokenNameAvailable(c, userId, 0, req.Name) {
 		return
 	}
-	routeOverrides, ok := validateTokenRouteOverrides(c, req.RouteOverrides)
+	var requestedOverrides []tokenRouteOverrideRequest
+	if req.RouteOverrides != nil {
+		requestedOverrides = *req.RouteOverrides
+	}
+	routeOverrides, ok := validateTokenRouteOverrides(c, requestedOverrides)
 	if !ok {
 		return
 	}
@@ -607,21 +611,52 @@ func GetTokenRouteOptions(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	actor, accessSnapshots, err := resolveRequestRouteLineActor(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
-	slotItems := make([]routeSlotDTO, 0, len(slots))
+	enabledSlotById := make(map[int]model.RouteSlot, len(slots))
+	for _, slot := range slots {
+		if slot.Enabled {
+			enabledSlotById[slot.Id] = slot
+		}
+	}
+
+	lineItems := make([]routeLineDTO, 0, len(lines))
+	visibleLineIds := make(map[int]struct{}, len(lines))
+	slotsWithVisibleLines := make(map[int]struct{}, len(slots))
+	for _, line := range lines {
+		if line.SlotId == nil {
+			continue
+		}
+		if _, ok := enabledSlotById[*line.SlotId]; !ok {
+			continue
+		}
+		if !model.CanActorSeeRouteLineWithSnapshot(actor, line, accessSnapshots) {
+			continue
+		}
+		lineItems = append(lineItems, routeLineToDTO(line))
+		visibleLineIds[line.Id] = struct{}{}
+		slotsWithVisibleLines[*line.SlotId] = struct{}{}
+	}
+
+	slotItems := make([]routeSlotDTO, 0, len(slotsWithVisibleLines))
 	for _, slot := range slots {
 		if !slot.Enabled {
 			continue
 		}
-		slotItems = append(slotItems, routeSlotToDTO(slot))
-	}
-
-	lineItems := make([]routeLineDTO, 0, len(lines))
-	for _, line := range lines {
-		if line.SlotId == nil || !line.Enabled || !line.Visible {
+		if _, ok := slotsWithVisibleLines[slot.Id]; !ok {
 			continue
 		}
-		lineItems = append(lineItems, routeLineToDTO(line))
+		dto := routeSlotToDTO(slot)
+		if dto.DefaultRouteLineId != nil {
+			if _, ok := visibleLineIds[*dto.DefaultRouteLineId]; !ok {
+				dto.DefaultRouteLineId = nil
+			}
+		}
+		slotItems = append(slotItems, dto)
 	}
 
 	common.ApiSuccess(c, gin.H{
@@ -653,7 +688,7 @@ func GetAdminUserTokens(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if err := enrichTokensWithRouteStrategies(tokens); err != nil {
+	if err := enrichTokensWithRouteStrategiesForView(tokens, false); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -675,17 +710,6 @@ func SwitchAdminTokenRoutes(c *gin.Context) {
 	}
 	if !validateTokenRouteTarget(c, req.RouteSlotId, req.RouteLineId, req.RouteLineId > 0) {
 		return
-	}
-	if req.RouteLineId == 0 {
-		slot, err := model.GetRouteSlotById(req.RouteSlotId)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		if slot.DefaultRouteLineId == nil {
-			common.ApiErrorMsg(c, "route slot default route line is not configured")
-			return
-		}
 	}
 	count, err := model.BatchUpsertTokenRouteOverrides(req.UserId, tokenIds, req.RouteSlotId, req.RouteLineId)
 	if err != nil {
@@ -745,9 +769,10 @@ func UpdateToken(c *gin.Context) {
 		return
 	}
 	var routeOverrides []model.ApiKeyRouteOverrideInput
-	if statusOnly == "" {
+	shouldUpdateRouteOverrides := statusOnly == "" && req.RouteOverrides != nil
+	if shouldUpdateRouteOverrides {
 		var ok bool
-		routeOverrides, ok = validateTokenRouteOverrides(c, req.RouteOverrides)
+		routeOverrides, ok = validateTokenRouteOverrides(c, *req.RouteOverrides)
 		if !ok {
 			return
 		}
@@ -768,7 +793,7 @@ func UpdateToken(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if statusOnly == "" {
+	if shouldUpdateRouteOverrides {
 		var ok bool
 		routeOverrides, ok = enforceLockedTokenRoute(c, cleanToken, routeOverrides)
 		if !ok {
@@ -804,10 +829,10 @@ func UpdateToken(c *gin.Context) {
 		cleanToken.Group = req.Group
 		cleanToken.CrossGroupRetry = req.CrossGroupRetry
 	}
-	if statusOnly != "" {
-		err = cleanToken.Update()
-	} else {
+	if shouldUpdateRouteOverrides {
 		err = cleanToken.UpdateWithRouteOverrides(routeOverrides)
+	} else {
+		err = cleanToken.Update()
 	}
 	if err != nil {
 		common.ApiError(c, err)
@@ -952,7 +977,17 @@ func enforceLockedTokenRoute(
 
 func validateTokenRouteOverrides(c *gin.Context, requests []tokenRouteOverrideRequest) ([]model.ApiKeyRouteOverrideInput, bool) {
 	overrides := make([]model.ApiKeyRouteOverrideInput, 0, len(requests))
+	if len(requests) == 0 {
+		return overrides, true
+	}
+	actor, accessSnapshots, err := resolveRequestRouteLineActor(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return nil, false
+	}
 	seenSlots := make(map[int]bool, len(requests))
+	slotIds := make([]int, 0, len(requests))
+	lineIds := make([]int, 0, len(requests))
 	for _, req := range requests {
 		if req.RouteSlotId <= 0 || req.RouteLineId <= 0 {
 			common.ApiErrorMsg(c, "route slot and route line cannot be empty")
@@ -963,22 +998,37 @@ func validateTokenRouteOverrides(c *gin.Context, requests []tokenRouteOverrideRe
 			return nil, false
 		}
 		seenSlots[req.RouteSlotId] = true
+		slotIds = append(slotIds, req.RouteSlotId)
+		lineIds = append(lineIds, req.RouteLineId)
+	}
 
-		slot, err := model.GetRouteSlotById(req.RouteSlotId)
-		if err != nil {
-			common.ApiError(c, err)
+	slotById, err := model.GetRouteSlotsByIds(slotIds)
+	if err != nil {
+		common.ApiError(c, err)
+		return nil, false
+	}
+	lineById, err := model.GetRouteLinesByIds(lineIds)
+	if err != nil {
+		common.ApiError(c, err)
+		return nil, false
+	}
+
+	for _, req := range requests {
+		slot, ok := slotById[req.RouteSlotId]
+		if !ok {
+			common.ApiErrorMsg(c, "route slot not found")
 			return nil, false
 		}
 		if !slot.Enabled {
 			common.ApiErrorMsg(c, "route slot is disabled")
 			return nil, false
 		}
-		line, err := model.GetRouteLineById(req.RouteLineId)
-		if err != nil {
-			common.ApiError(c, err)
+		line, ok := lineById[req.RouteLineId]
+		if !ok {
+			common.ApiErrorMsg(c, "route line not found")
 			return nil, false
 		}
-		if !line.Enabled || !line.Visible {
+		if !model.CanActorSeeRouteLineWithSnapshot(actor, line, accessSnapshots) {
 			common.ApiErrorMsg(c, "route line is not available")
 			return nil, false
 		}
@@ -995,50 +1045,39 @@ func validateTokenRouteOverrides(c *gin.Context, requests []tokenRouteOverrideRe
 }
 
 func enrichTokensWithRouteStrategies(tokens []*model.Token) error {
+	return enrichTokensWithRouteStrategiesForView(tokens, true)
+}
+
+func enrichTokensWithRouteStrategiesForView(tokens []*model.Token, maskInaccessibleSlots bool) error {
 	if len(tokens) == 0 {
 		return nil
 	}
 
 	tokenIds := make([]int, 0, len(tokens))
+	userIds := make([]int, 0, len(tokens))
 	for _, token := range tokens {
 		if token != nil {
 			tokenIds = append(tokenIds, token.Id)
+			if token.UserId > 0 {
+				userIds = append(userIds, token.UserId)
+			}
 		}
-	}
-	overrides, err := model.ListTokenRouteOverridesByTokenIds(tokenIds)
-	if err != nil {
-		return err
-	}
-	locks, err := model.ListActiveRouteSwitchLocks(tokenIds)
-	if err != nil {
-		return err
-	}
-	locksByTokenSlot := make(map[[2]int]int, len(locks))
-	for _, lock := range locks {
-		locksByTokenSlot[[2]int{lock.TokenId, lock.RouteSlotId}] = lock.TargetLineId
 	}
 	slots, err := model.ListRouteSlots()
 	if err != nil {
 		return err
 	}
-	lines, err := model.ListRouteLines()
-	if err != nil {
-		return err
-	}
-
 	enabledSlots := make([]model.RouteSlot, 0, len(slots))
 	for _, slot := range slots {
 		if slot.Enabled {
 			enabledSlots = append(enabledSlots, slot)
 		}
 	}
-	lineById := make(map[int]model.RouteLine, len(lines))
-	for _, line := range lines {
-		if line.Enabled && line.Visible {
-			lineById[line.Id] = line
-		}
-	}
 
+	overrides, err := model.ListTokenRouteOverridesByTokenIds(tokenIds)
+	if err != nil {
+		return err
+	}
 	overridesByToken := make(map[int][]model.ApiKeyRouteOverride)
 	overridesByTokenSlot := make(map[int]map[int]model.ApiKeyRouteOverride)
 	for _, override := range overrides {
@@ -1048,18 +1087,126 @@ func enrichTokensWithRouteStrategies(tokens []*model.Token) error {
 		}
 		overridesByTokenSlot[override.TokenId][override.RouteSlotId] = override
 	}
+	if len(enabledSlots) == 0 {
+		for _, token := range tokens {
+			if token == nil {
+				continue
+			}
+			if maskInaccessibleSlots {
+				token.RouteOverrides = []model.ApiKeyRouteOverride{}
+			} else {
+				token.RouteOverrides = overridesByToken[token.Id]
+			}
+			token.RouteOverridesCount = len(token.RouteOverrides)
+			token.EffectiveRouteLines = make([]model.ApiKeyEffectiveRouteLine, 0)
+		}
+		return nil
+	}
+
+	locks, err := model.ListActiveRouteSwitchLocks(tokenIds)
+	if err != nil {
+		return err
+	}
+	adminByUser, err := model.GetUserAdminMap(userIds)
+	if err != nil {
+		return err
+	}
+	accessByUser, err := model.ListUserRouteLineAccessMaps(userIds)
+	if err != nil {
+		return err
+	}
+	locksByTokenSlot := make(map[[2]int]int, len(locks))
+	for _, lock := range locks {
+		locksByTokenSlot[[2]int{lock.TokenId, lock.RouteSlotId}] = lock.TargetLineId
+	}
+	lines, err := model.ListRouteLines()
+	if err != nil {
+		return err
+	}
+
+	lineById := make(map[int]model.RouteLine, len(lines))
+	linesBySlot := make(map[int][]model.RouteLine, len(enabledSlots))
+	for _, line := range lines {
+		if line.Enabled && line.Visible {
+			lineById[line.Id] = line
+			if line.SlotId != nil {
+				linesBySlot[*line.SlotId] = append(linesBySlot[*line.SlotId], line)
+			}
+		}
+	}
+
+	type ownerVisibilityCache struct {
+		visibleSlots     map[int]bool
+		visibleLines     map[int]bool
+		sanitizedSlotDTO map[int]model.ApiKeyRouteSlotSummary
+	}
+	visibilityByOwner := make(map[int]ownerVisibilityCache)
+	getOwnerVisibility := func(ownerId int) ownerVisibilityCache {
+		if cached, ok := visibilityByOwner[ownerId]; ok {
+			return cached
+		}
+		actor := model.RouteLineAccessActor{
+			UserId:  ownerId,
+			IsAdmin: adminByUser[ownerId],
+		}
+		accessMap := accessByUser[ownerId]
+		vis := ownerVisibilityCache{
+			visibleSlots:     make(map[int]bool, len(enabledSlots)),
+			visibleLines:     make(map[int]bool, len(lineById)),
+			sanitizedSlotDTO: make(map[int]model.ApiKeyRouteSlotSummary, len(enabledSlots)),
+		}
+		for _, slot := range enabledSlots {
+			hasVisible := false
+			for _, candidate := range linesBySlot[slot.Id] {
+				if model.CanActorSeeRouteLine(actor, candidate, accessMap) {
+					vis.visibleLines[candidate.Id] = true
+					hasVisible = true
+				}
+			}
+			vis.visibleSlots[slot.Id] = hasVisible
+			summary := routeSlotSummary(slot)
+			if summary.DefaultRouteLineId != nil && !vis.visibleLines[*summary.DefaultRouteLineId] {
+				summary.DefaultRouteLineId = nil
+			}
+			vis.sanitizedSlotDTO[slot.Id] = summary
+		}
+		visibilityByOwner[ownerId] = vis
+		return vis
+	}
 
 	for _, token := range tokens {
 		if token == nil {
 			continue
 		}
-		token.RouteOverrides = overridesByToken[token.Id]
+		vis := getOwnerVisibility(token.UserId)
+
+		rawOverrides := overridesByToken[token.Id]
+		if maskInaccessibleSlots {
+			filteredOverrides := make([]model.ApiKeyRouteOverride, 0, len(rawOverrides))
+			for _, override := range rawOverrides {
+				if vis.visibleSlots[override.RouteSlotId] && vis.visibleLines[override.RouteLineId] {
+					filteredOverrides = append(filteredOverrides, override)
+				}
+			}
+			token.RouteOverrides = filteredOverrides
+			if token.LockedRouteSlotId != nil && !vis.visibleSlots[*token.LockedRouteSlotId] {
+				token.LockedRouteSlotId = nil
+				token.LockedRouteLineId = nil
+			} else if token.LockedRouteLineId != nil && !vis.visibleLines[*token.LockedRouteLineId] {
+				token.LockedRouteLineId = nil
+			}
+		} else {
+			token.RouteOverrides = rawOverrides
+		}
 		token.RouteOverridesCount = len(token.RouteOverrides)
 		token.EffectiveRouteLines = make([]model.ApiKeyEffectiveRouteLine, 0, len(enabledSlots))
 
 		for _, slot := range enabledSlots {
+			slotHasVisibleLine := vis.visibleSlots[slot.Id]
+			slotSummary := vis.sanitizedSlotDTO[slot.Id]
+
 			item := model.ApiKeyEffectiveRouteLine{
-				RouteSlot: routeSlotSummary(slot),
+				RouteSlot: slotSummary,
 			}
 			lineId := 0
 			if token.RouteLocked &&
@@ -1076,12 +1223,19 @@ func enrichTokensWithRouteStrategies(tokens []*model.Token) error {
 			} else if override, ok := overridesByTokenSlot[token.Id][slot.Id]; ok {
 				lineId = override.RouteLineId
 				item.IsCustom = true
-			} else if slot.DefaultRouteLineId != nil {
-				lineId = *slot.DefaultRouteLineId
+			} else if slotSummary.DefaultRouteLineId != nil {
+				lineId = *slotSummary.DefaultRouteLineId
 			}
-			if line, ok := lineById[lineId]; ok {
-				summary := routeLineSummary(line)
-				item.RouteLine = &summary
+
+			if !slotHasVisibleLine && (maskInaccessibleSlots || !item.IsCustom) {
+				continue
+			}
+
+			if vis.visibleLines[lineId] {
+				if line, ok := lineById[lineId]; ok {
+					summary := routeLineSummary(line)
+					item.RouteLine = &summary
+				}
 			}
 			token.EffectiveRouteLines = append(token.EffectiveRouteLines, item)
 		}

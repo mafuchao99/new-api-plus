@@ -24,6 +24,7 @@ import {
   Pencil,
   Plus,
   Search,
+  ShieldCheck,
   Star,
   Tags,
   Trash2,
@@ -49,6 +50,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { cn } from '@/lib/utils'
 
+import { RouteLineAccessPanel } from './route-line-access-panel'
 import {
   billingModeLabel,
   formatDefaultRatio,
@@ -313,6 +315,15 @@ export function RouteLineDetailSheet(props: RouteLineDetailSheetProps) {
                         {t('Hidden')}
                       </Badge>
                     )}
+                    {line.accessMode === 'exclusive' && (
+                      <Badge
+                        variant='secondary'
+                        className='h-5 gap-1 bg-violet-500/12 px-1.5 text-[11px] text-violet-700 dark:text-violet-300'
+                      >
+                        <ShieldCheck className='size-3' aria-hidden='true' />
+                        {t('Exclusive')}
+                      </Badge>
+                    )}
                   </div>
                   <SheetDescription className='mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs'>
                     <span className='font-mono'>{line.code}</span>
@@ -397,6 +408,18 @@ export function RouteLineDetailSheet(props: RouteLineDetailSheetProps) {
                         className='h-4.5 px-1.5 text-[11px] tabular-nums'
                       >
                         {line.bindings.length}
+                      </Badge>
+                    </TabsTrigger>
+                    <TabsTrigger value='access' className='gap-1.5 px-3'>
+                      <ShieldCheck className='size-3.5' aria-hidden='true' />
+                      <span>{t('Access control')}</span>
+                      <Badge
+                        variant='secondary'
+                        className='h-4.5 px-1.5 text-[11px] tabular-nums'
+                      >
+                        {line.accessMode === 'exclusive'
+                          ? line.allowedUserCount
+                          : line.deniedUserCount}
                       </Badge>
                     </TabsTrigger>
                   </TabsList>
@@ -634,6 +657,14 @@ export function RouteLineDetailSheet(props: RouteLineDetailSheetProps) {
                       ))}
                     </div>
                   )}
+                </TabsContent>
+
+                {/* Access Control Tab */}
+                <TabsContent
+                  value='access'
+                  className='flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-4 sm:px-6'
+                >
+                  <RouteLineAccessPanel line={line} />
                 </TabsContent>
               </Tabs>
             </div>

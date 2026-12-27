@@ -25,7 +25,7 @@ func TestPatchRouteLineEnabledAndSlotDefaultPreserveOtherFields(t *testing.T) {
 	oldDB := model.DB
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineModelPrice{}, &model.ChannelRouteBinding{}))
+	require.NoError(t, db.AutoMigrate(&model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineUserAccess{}, &model.RouteLineModelPrice{}, &model.ChannelRouteBinding{}))
 	model.DB = db
 	t.Cleanup(func() {
 		model.DB = oldDB
@@ -105,8 +105,8 @@ func TestChannelBindingNonStreamPriority(t *testing.T) {
 		require.NoError(t, sqlDB.Close())
 	})
 	require.NoError(t, db.AutoMigrate(
-		&model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineModelPrice{}, &model.ChannelRouteBinding{},
-		&model.Channel{}, &model.Token{}, &model.ApiKeyRouteOverride{}, &model.RouteSwitchRule{}, &model.RouteSwitchOverride{},
+		&model.RouteSlot{}, &model.RouteLine{}, &model.RouteLineUserAccess{}, &model.RouteLineModelPrice{}, &model.ChannelRouteBinding{},
+		&model.User{}, &model.Channel{}, &model.Token{}, &model.ApiKeyRouteOverride{}, &model.RouteSwitchRule{}, &model.RouteSwitchOverride{},
 	))
 
 	slot := model.RouteSlot{Code: "gpt-chat", Name: "GPT Chat", Enabled: true}

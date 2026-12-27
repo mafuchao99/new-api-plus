@@ -26,6 +26,7 @@ import {
   ArrowDown,
   KeyRound,
   ShieldAlert,
+  ShieldCheck,
   Link2,
   CreditCard,
   Percent,
@@ -93,6 +94,11 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const handleRouteRatios = () => {
     setCurrentRow(user)
     setOpen('route-ratios')
+  }
+
+  const handleRouteAccess = () => {
+    setCurrentRow(user)
+    setOpen('route-access')
   }
 
   const handleQuotaHistory = () => {
@@ -266,6 +272,13 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           {t('Route Ratios')}
           <DropdownMenuShortcut>
             <Percent size={16} />
+          </DropdownMenuShortcut>
+        </DropdownMenuItem>
+
+        <DropdownMenuItem onSelect={handleRouteAccess}>
+          {t('Route Access')}
+          <DropdownMenuShortcut>
+            <ShieldCheck size={16} />
           </DropdownMenuShortcut>
         </DropdownMenuItem>
 

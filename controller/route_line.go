@@ -55,19 +55,34 @@ type routeLineSlotDTO struct {
 }
 
 type routeLineDTO struct {
-	Id           int                         `json:"id"`
-	SlotId       *int                        `json:"slot_id,omitempty"`
-	Code         string                      `json:"code"`
-	Name         string                      `json:"name"`
-	Description  string                      `json:"description"`
-	DefaultRatio *float64                    `json:"default_ratio,omitempty"`
-	Visible      bool                        `json:"visible"`
-	Enabled      bool                        `json:"enabled"`
-	Sort         int                         `json:"sort"`
-	Remark       string                      `json:"remark"`
-	ModelPrices  []model.RouteLineModelPrice `json:"model_prices"`
-	Bindings     []routeLineBindingDTO       `json:"bindings"`
-	Slot         *routeLineSlotDTO           `json:"slot,omitempty"`
+	Id               int                         `json:"id"`
+	SlotId           *int                        `json:"slot_id,omitempty"`
+	Code             string                      `json:"code"`
+	Name             string                      `json:"name"`
+	Description      string                      `json:"description"`
+	DefaultRatio     *float64                    `json:"default_ratio,omitempty"`
+	AccessMode       string                      `json:"access_mode"`
+	AllowedUserCount int                         `json:"allowed_user_count"`
+	DeniedUserCount  int                         `json:"denied_user_count"`
+	Visible          bool                        `json:"visible"`
+	Enabled          bool                        `json:"enabled"`
+	Sort             int                         `json:"sort"`
+	Remark           string                      `json:"remark"`
+	ModelPrices      []model.RouteLineModelPrice `json:"model_prices"`
+	Bindings         []routeLineBindingDTO       `json:"bindings"`
+	Slot             *routeLineSlotDTO           `json:"slot,omitempty"`
+}
+
+type routeLineAccessDTO struct {
+	RouteLineId int                             `json:"route_line_id"`
+	AccessMode  string                          `json:"access_mode"`
+	AccessType  string                          `json:"access_type"`
+	Users       []model.RouteLineAccessUserItem `json:"users"`
+}
+
+type saveRouteLineAccessRequest struct {
+	AccessMode *string `json:"access_mode"`
+	UserIds    *[]int  `json:"user_ids"`
 }
 
 type saveRouteSlotRequest struct {
@@ -87,6 +102,7 @@ type createRouteLineRequest struct {
 	Name         string   `json:"name"`
 	Description  string   `json:"description"`
 	DefaultRatio *float64 `json:"default_ratio"`
+	AccessMode   *string  `json:"access_mode"`
 	Visible      *bool    `json:"visible"`
 	Enabled      *bool    `json:"enabled"`
 	Sort         int      `json:"sort"`
@@ -120,9 +136,26 @@ func GetRouteLines(c *gin.Context) {
 		return
 	}
 
+	lineIds := make([]int, 0, len(lines))
+	for _, line := range lines {
+		lineIds = append(lineIds, line.Id)
+	}
+	accessCounts, err := model.CountRouteLineUserAccessByLineIds(lineIds)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
 	items := make([]routeLineDTO, 0, len(lines))
 	for _, line := range lines {
-		items = append(items, routeLineToDTO(line))
+		dto := routeLineToDTO(line)
+		counts := accessCounts[line.Id]
+		if dto.AccessMode == model.RouteLineAccessModeExclusive {
+			dto.AllowedUserCount = counts.AllowCount
+		} else {
+			dto.DeniedUserCount = counts.DenyCount
+		}
+		items = append(items, dto)
 	}
 
 	common.ApiSuccess(c, gin.H{
@@ -290,6 +323,10 @@ func CreateRouteLine(c *gin.Context) {
 		return
 	}
 	defaultRatio := normalizeDefaultRatio(req.DefaultRatio)
+	accessMode, ok := parseRouteLineAccessMode(c, req.AccessMode, model.RouteLineAccessModePublic)
+	if !ok {
+		return
+	}
 
 	visible := true
 	if req.Visible != nil {
@@ -306,6 +343,7 @@ func CreateRouteLine(c *gin.Context) {
 		Name:         name,
 		Description:  strings.TrimSpace(req.Description),
 		DefaultRatio: defaultRatio,
+		AccessMode:   accessMode,
 		Visible:      visible,
 		Enabled:      enabled,
 		Sort:         req.Sort,
@@ -353,12 +391,17 @@ func UpdateRouteLine(c *gin.Context) {
 		return
 	}
 	defaultRatio := normalizeDefaultRatio(req.DefaultRatio)
+	accessMode, ok := parseRouteLineAccessMode(c, req.AccessMode, line.EffectiveAccessMode())
+	if !ok {
+		return
+	}
 
 	line.SlotId = req.SlotId
 	line.Code = code
 	line.Name = name
 	line.Description = strings.TrimSpace(req.Description)
 	line.DefaultRatio = defaultRatio
+	line.AccessMode = accessMode
 	line.Sort = req.Sort
 	line.Remark = strings.TrimSpace(req.Remark)
 	if req.Visible != nil {
@@ -405,6 +448,75 @@ func SetRouteLineEnabled(c *gin.Context) {
 	}
 	line.Enabled = *req.Enabled
 	common.ApiSuccess(c, routeLineToDTO(*line))
+}
+
+func GetRouteLineAccess(c *gin.Context) {
+	routeLineId, err := strconv.Atoi(c.Param("id"))
+	if err != nil || routeLineId <= 0 {
+		common.ApiErrorMsg(c, "invalid route line id")
+		return
+	}
+	line, err := model.GetRouteLineById(routeLineId)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	mode := line.EffectiveAccessMode()
+	accessType := model.RouteLineUserAccessTypeForMode(mode)
+	users, err := model.ListRouteLineAccessUsers(line.Id, accessType)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, routeLineAccessDTO{
+		RouteLineId: line.Id,
+		AccessMode:  mode,
+		AccessType:  accessType,
+		Users:       users,
+	})
+}
+
+func UpdateRouteLineAccess(c *gin.Context) {
+	routeLineId, err := strconv.Atoi(c.Param("id"))
+	if err != nil || routeLineId <= 0 {
+		common.ApiErrorMsg(c, "invalid route line id")
+		return
+	}
+	req := saveRouteLineAccessRequest{}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if req.UserIds == nil {
+		common.ApiErrorMsg(c, "user_ids is required")
+		return
+	}
+	var modePtr *string
+	if req.AccessMode != nil {
+		parsedMode, ok := parseRouteLineAccessMode(c, req.AccessMode, "")
+		if !ok {
+			return
+		}
+		modePtr = &parsedMode
+	}
+
+	effectiveMode, err := model.SaveRouteLineUserAccess(routeLineId, modePtr, *req.UserIds)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	accessType := model.RouteLineUserAccessTypeForMode(effectiveMode)
+	users, err := model.ListRouteLineAccessUsers(routeLineId, accessType)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, routeLineAccessDTO{
+		RouteLineId: routeLineId,
+		AccessMode:  effectiveMode,
+		AccessType:  accessType,
+		Users:       users,
+	})
 }
 
 func SaveRouteLineModelPrice(c *gin.Context) {
@@ -589,6 +701,7 @@ func routeLineToDTO(line model.RouteLine) routeLineDTO {
 		Name:         line.Name,
 		Description:  line.Description,
 		DefaultRatio: normalizeDefaultRatio(line.DefaultRatio),
+		AccessMode:   line.EffectiveAccessMode(),
 		Visible:      line.Visible,
 		Enabled:      line.Enabled,
 		Sort:         line.Sort,
@@ -745,4 +858,16 @@ func normalizeDefaultRatio(ratio *float64) *float64 {
 	}
 	defaultRatio := 1.0
 	return &defaultRatio
+}
+
+func parseRouteLineAccessMode(c *gin.Context, raw *string, fallback string) (string, bool) {
+	if raw == nil {
+		return model.NormalizeRouteLineAccessMode(fallback), true
+	}
+	mode := strings.TrimSpace(strings.ToLower(*raw))
+	if mode != model.RouteLineAccessModePublic && mode != model.RouteLineAccessModeExclusive {
+		common.ApiErrorMsg(c, "unsupported route line access mode")
+		return "", false
+	}
+	return mode, true
 }

@@ -89,10 +89,19 @@ func GetRoutePerfMetricsSummary(c *gin.Context) {
 		return
 	}
 
+	actor, accessSnapshots, err := resolveRequestRouteLineActor(c)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+
 	pricings, _, _, _ := getVisiblePricingForRequest(c)
 	enabledLines := make([]model.RouteLine, 0, len(lines))
 	for _, line := range lines {
-		if !isPublicRouteLine(line) {
+		if !model.CanActorSeeRouteLineWithSnapshot(actor, line, accessSnapshots) {
 			continue
 		}
 		enabledLines = append(enabledLines, line)
@@ -213,9 +222,18 @@ func GetModelRoutePerfMetrics(c *gin.Context) {
 		return
 	}
 
+	actor, accessSnapshots, err := resolveRequestRouteLineActor(c)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+
 	matchedLines := make([]model.RouteLine, 0)
 	for _, line := range lines {
-		if !isPublicRouteLine(line) {
+		if !model.CanActorSeeRouteLineWithSnapshot(actor, line, accessSnapshots) {
 			continue
 		}
 		if _, ok := routeLineSupportsPricingModel(line, modelName); !ok {
