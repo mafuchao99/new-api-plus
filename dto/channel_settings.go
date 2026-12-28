@@ -6,15 +6,93 @@ import (
 	"strings"
 )
 
+const (
+	ChannelProxyModeDirect = "direct"
+	ChannelProxyModeCustom = "custom"
+	ChannelProxyModeProxy  = "proxy"
+	ChannelProxyModePool   = "pool"
+)
+
 type ChannelSettings struct {
-	ForceFormat            bool   `json:"force_format,omitempty"`
-	ThinkingToContent      bool   `json:"thinking_to_content,omitempty"`
-	Proxy                  string `json:"proxy"`
+	ForceFormat               bool   `json:"force_format,omitempty"`
+	ThinkingToContent         bool   `json:"thinking_to_content,omitempty"`
+	Proxy                     string `json:"proxy"`
+	ProxyMode                 string `json:"proxy_mode,omitempty"`
+	ProxyID                   int    `json:"proxy_id,omitempty"`
+	ProxyPoolID               int    `json:"proxy_pool_id,omitempty"`
 	PassThroughBodyEnabled    bool   `json:"pass_through_body_enabled,omitempty"`
 	ResponsesWebSocketEnabled bool   `json:"responses_websocket_enabled,omitempty"`
 	SystemPrompt              string `json:"system_prompt,omitempty"`
 	SystemPromptOverride      bool   `json:"system_prompt_override,omitempty"`
 	NoChargeEmptyFailure      bool   `json:"no_charge_empty_failure,omitempty"`
+}
+
+// EffectiveProxyMode returns the normalized proxy mode for a channel,
+// preserving backward compatibility with legacy channels that only set Proxy.
+func (s ChannelSettings) EffectiveProxyMode() string {
+	mode := strings.ToLower(strings.TrimSpace(s.ProxyMode))
+	switch mode {
+	case ChannelProxyModeDirect, ChannelProxyModeCustom, ChannelProxyModeProxy, ChannelProxyModePool:
+		return mode
+	case "":
+		if strings.TrimSpace(s.Proxy) != "" {
+			return ChannelProxyModeCustom
+		}
+		return ChannelProxyModeDirect
+	default:
+		return mode
+	}
+}
+
+func (s ChannelSettings) ValidateProxy() error {
+	mode := strings.ToLower(strings.TrimSpace(s.ProxyMode))
+	switch mode {
+	case "":
+		if strings.TrimSpace(s.Proxy) != "" {
+			return validateChannelProxyURL(s.Proxy)
+		}
+		return nil
+	case ChannelProxyModeDirect:
+		return nil
+	case ChannelProxyModeCustom:
+		if strings.TrimSpace(s.Proxy) == "" {
+			return fmt.Errorf("proxy address is required when proxy_mode is custom")
+		}
+		return validateChannelProxyURL(s.Proxy)
+	case ChannelProxyModeProxy:
+		if s.ProxyID <= 0 {
+			return fmt.Errorf("proxy_id is required when proxy_mode is proxy")
+		}
+		return nil
+	case ChannelProxyModePool:
+		if s.ProxyPoolID <= 0 {
+			return fmt.Errorf("proxy_pool_id is required when proxy_mode is pool")
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid proxy_mode: %s", s.ProxyMode)
+	}
+}
+
+func validateChannelProxyURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if strings.ContainsAny(trimmed, "\r\n\t ") {
+		return fmt.Errorf("proxy url must not contain whitespace")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid proxy url syntax")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("unsupported proxy scheme: %s, must be http, https, socks5 or socks5h", parsed.Scheme)
+	}
+	if strings.TrimSpace(parsed.Hostname()) == "" {
+		return fmt.Errorf("proxy host is required")
+	}
+	return nil
 }
 
 type VertexKeyType string

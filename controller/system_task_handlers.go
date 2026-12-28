@@ -23,6 +23,7 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(upstreamBalanceMonitorHandler{})
+	service.RegisterSystemTaskHandler(proxyHealthCheckHandler{})
 }
 
 // channelTestHandler runs the scheduled "test all channels" job. Enablement and
@@ -183,6 +184,33 @@ func (upstreamBalanceMonitorHandler) NewPayload() any { return nil }
 
 func (upstreamBalanceMonitorHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	summary, err := service.RunUpstreamBalanceMonitorTask(ctx)
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, err)
+		return
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
+}
+
+type proxyHealthCheckHandler struct{}
+
+func (proxyHealthCheckHandler) Type() string { return model.SystemTaskTypeProxyHealthCheck }
+
+func (proxyHealthCheckHandler) Enabled() bool {
+	return common.GetEnvOrDefaultBool("PROXY_HEALTH_CHECK_ENABLED", true) && model.HasEnabledProxies()
+}
+
+func (proxyHealthCheckHandler) Interval() time.Duration {
+	minutes := common.GetEnvOrDefault("PROXY_HEALTH_CHECK_INTERVAL_MINUTES", 15)
+	if minutes < 1 {
+		minutes = 15
+	}
+	return time.Duration(minutes) * time.Minute
+}
+
+func (proxyHealthCheckHandler) NewPayload() any { return nil }
+
+func (proxyHealthCheckHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	summary, err := service.RunProxyHealthCheckTask(ctx)
 	if err != nil {
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, err)
 		return

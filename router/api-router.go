@@ -262,6 +262,31 @@ func SetApiRouter(router *gin.Engine) {
 			routeSwitchRuleRoute.PATCH("/:id/enabled", controller.SetRouteSwitchRuleEnabled)
 			routeSwitchRuleRoute.DELETE("/:id", controller.DeleteRouteSwitchRule)
 		}
+		proxyRoute := apiRouter.Group("/proxy", middleware.AdminAuth())
+		{
+			proxyRoute.GET("/", controller.GetProxies)
+			proxyRoute.GET("/options", controller.GetProxyOptions)
+			proxyRoute.POST("/", controller.CreateProxy)
+			proxyRoute.POST("/batch", controller.BatchImportProxies)
+			proxyRoute.POST("/batch-test", controller.BatchTestProxies)
+			proxyRoute.PUT("/:id", controller.UpdateProxy)
+			proxyRoute.PATCH("/:id/status", controller.UpdateProxyStatus)
+			proxyRoute.DELETE("/:id", controller.DeleteProxy)
+			proxyRoute.POST("/:id/test", controller.TestProxy)
+			proxyRoute.POST("/:id/quality-check", controller.CheckProxyQuality)
+			proxyRoute.POST("/:id/reset-cooldown", controller.ResetProxyCooldown)
+			proxyRoute.GET("/:id/channels", controller.GetProxyBoundChannels)
+		}
+		proxyPoolRoute := apiRouter.Group("/proxy-pool", middleware.AdminAuth())
+		{
+			proxyPoolRoute.GET("/", controller.GetProxyPools)
+			proxyPoolRoute.POST("/", controller.CreateProxyPool)
+			proxyPoolRoute.PUT("/:id", controller.UpdateProxyPool)
+			proxyPoolRoute.PATCH("/:id/status", controller.UpdateProxyPoolStatus)
+			proxyPoolRoute.DELETE("/:id", controller.DeleteProxyPool)
+			proxyPoolRoute.POST("/:id/reset-cooldown", controller.ResetProxyPoolCooldowns)
+			proxyPoolRoute.GET("/:id/channels", controller.GetProxyPoolBoundChannels)
+		}
 		channelRoute := apiRouter.Group("/channel")
 		channelRoute.Use(middleware.AdminAuth())
 		{

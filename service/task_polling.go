@@ -235,7 +235,11 @@ func updateSunoTasks(ctx context.Context, channelId int, taskIds []string, taskM
 	if adaptor == nil {
 		return errors.New("adaptor not found")
 	}
-	proxy := ch.GetSetting().Proxy
+	proxy, err := ResolveChannelProxyURL(ch.GetSetting())
+	if err != nil {
+		common.SysLog(fmt.Sprintf("UpdateSunoTask resolve proxy error for channel #%d: %v", ch.Id, err))
+		return err
+	}
 	resp, err := adaptor.FetchTask(*ch.BaseURL, ch.Key, map[string]any{
 		"ids": taskIds,
 	}, proxy)
@@ -436,7 +440,10 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	if ch.GetBaseURL() != "" {
 		baseURL = ch.GetBaseURL()
 	}
-	proxy := ch.GetSetting().Proxy
+	proxy, err := ResolveChannelProxyURL(ch.GetSetting())
+	if err != nil {
+		return fmt.Errorf("resolve channel proxy failed for channel #%d: %w", ch.Id, err)
+	}
 
 	task := taskM[taskId]
 	if task == nil {

@@ -103,6 +103,11 @@ func main() {
 	// 热更新配置
 	go model.SyncOptions(common.SyncFrequency)
 
+	// 初始化代理节点与代理池缓存
+	if err := service.RefreshProxyCache(); err != nil {
+		common.SysLog("failed to warm proxy cache: " + err.Error())
+	}
+
 	// 数据看板
 	go model.UpdateQuotaData()
 

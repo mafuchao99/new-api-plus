@@ -23,6 +23,7 @@ import {
   CreditCard,
   FileText,
   FlaskConical,
+  Globe,
   HeartPulse,
   Key,
   LayoutDashboard,
@@ -131,6 +132,12 @@ export function useSidebarData(): SidebarData {
             title: t('Channels'),
             url: '/channels',
             icon: Radio,
+          },
+          {
+            title: t('Proxy Pool'),
+            url: '/proxies',
+            icon: Globe,
+            requiredRole: ROLE.ADMIN,
           },
           {
             title: t('Traffic Risk Control'),

@@ -187,6 +187,9 @@ export const channelFormSchema = z
     force_format: z.boolean().optional(),
     thinking_to_content: z.boolean().optional(),
     proxy: z.string().optional(),
+    proxy_mode: z.enum(['direct', 'custom', 'proxy', 'pool']).optional(),
+    proxy_id: z.number().optional(),
+    proxy_pool_id: z.number().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
     no_charge_empty_failure: z.boolean().optional(),
@@ -291,6 +294,23 @@ export const channelFormSchema = z
         'Vertex AI API Key mode does not support batch creation'
       )
     }
+
+    if (data.proxy_mode === 'custom' && !data.proxy?.trim()) {
+      addRequiredIssue(
+        ctx,
+        'proxy',
+        'Proxy address is required when using custom proxy mode'
+      )
+    }
+    if (data.proxy_mode === 'proxy' && (!data.proxy_id || data.proxy_id <= 0)) {
+      addRequiredIssue(ctx, 'proxy_id', 'Please select a proxy node')
+    }
+    if (
+      data.proxy_mode === 'pool' &&
+      (!data.proxy_pool_id || data.proxy_pool_id <= 0)
+    ) {
+      addRequiredIssue(ctx, 'proxy_pool_id', 'Please select a proxy pool')
+    }
   })
 
 export type ChannelFormValues = z.infer<typeof channelFormSchema>
@@ -329,6 +349,9 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   force_format: false,
   thinking_to_content: false,
   proxy: '',
+  proxy_mode: 'direct',
+  proxy_id: 0,
+  proxy_pool_id: 0,
   pass_through_body_enabled: false,
   responses_websocket_enabled: false,
   no_charge_empty_failure: false,
@@ -365,10 +388,25 @@ export function transformChannelToFormDefaults(
   channel: Channel
 ): ChannelFormValues {
   // Parse channel extra settings from setting field
-  let extraSettings = {
+  let extraSettings: {
+    force_format: boolean
+    thinking_to_content: boolean
+    proxy: string
+    proxy_mode: 'direct' | 'custom' | 'proxy' | 'pool'
+    proxy_id: number
+    proxy_pool_id: number
+    pass_through_body_enabled: boolean
+    responses_websocket_enabled: boolean
+    no_charge_empty_failure: boolean
+    system_prompt: string
+    system_prompt_override: boolean
+  } = {
     force_format: false,
     thinking_to_content: false,
     proxy: '',
+    proxy_mode: 'direct',
+    proxy_id: 0,
+    proxy_pool_id: 0,
     pass_through_body_enabled: false,
     responses_websocket_enabled: false,
     no_charge_empty_failure: false,
@@ -379,10 +417,29 @@ export function transformChannelToFormDefaults(
   if (channel.setting) {
     try {
       const parsed = JSON.parse(channel.setting)
+      const rawProxy = typeof parsed.proxy === 'string' ? parsed.proxy : ''
+      const rawMode =
+        typeof parsed.proxy_mode === 'string'
+          ? parsed.proxy_mode.trim().toLowerCase()
+          : ''
+      let normalizedMode: 'direct' | 'custom' | 'proxy' | 'pool' = 'direct'
+      if (
+        rawMode === 'direct' ||
+        rawMode === 'custom' ||
+        rawMode === 'proxy' ||
+        rawMode === 'pool'
+      ) {
+        normalizedMode = rawMode
+      } else if (rawProxy.trim() !== '') {
+        normalizedMode = 'custom'
+      }
       extraSettings = {
         force_format: parsed.force_format || false,
         thinking_to_content: parsed.thinking_to_content || false,
-        proxy: parsed.proxy || '',
+        proxy: rawProxy,
+        proxy_mode: normalizedMode,
+        proxy_id: Number(parsed.proxy_id) || 0,
+        proxy_pool_id: Number(parsed.proxy_pool_id) || 0,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled || false,
@@ -499,10 +556,14 @@ export function transformChannelToFormDefaults(
  * Build the setting JSON string from form extra settings
  */
 function buildSettingJSON(formData: ChannelFormValues): string {
+  const mode = formData.proxy_mode || (formData.proxy?.trim() ? 'custom' : 'direct')
   const settingObj = {
     force_format: formData.force_format || false,
     thinking_to_content: formData.thinking_to_content || false,
-    proxy: formData.proxy || '',
+    proxy: mode === 'custom' ? formData.proxy?.trim() || '' : '',
+    proxy_mode: mode,
+    proxy_id: mode === 'proxy' ? formData.proxy_id || 0 : 0,
+    proxy_pool_id: mode === 'pool' ? formData.proxy_pool_id || 0 : 0,
     pass_through_body_enabled: formData.pass_through_body_enabled || false,
     responses_websocket_enabled: formData.responses_websocket_enabled || false,
     no_charge_empty_failure: formData.no_charge_empty_failure || false,

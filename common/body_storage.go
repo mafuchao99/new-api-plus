@@ -80,6 +80,21 @@ func (m *memoryStorage) Bytes() ([]byte, error) {
 	return m.data, nil
 }
 
+// ReplayableBody provides an independent reader cursor starting at offset 0
+// without sharing or mutating the primary seek position (safe for transport retries).
+type ReplayableBody interface {
+	NewIndependentReader() (io.ReadCloser, error)
+}
+
+func (m *memoryStorage) NewIndependentReader() (io.ReadCloser, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if atomic.LoadInt32(&m.closed) == 1 {
+		return nil, ErrStorageClosed
+	}
+	return io.NopCloser(bytes.NewReader(m.data)), nil
+}
+
 func (m *memoryStorage) Size() int64 {
 	return m.size
 }
@@ -302,9 +317,31 @@ func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes
 	return storage, nil
 }
 
+func (d *diskStorage) NewIndependentReader() (io.ReadCloser, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if atomic.LoadInt32(&d.closed) == 1 {
+		return nil, ErrStorageClosed
+	}
+	return io.NopCloser(io.NewSectionReader(d.file, 0, d.size)), nil
+}
+
+type readerOnlyReadSeekerReplayable struct {
+	io.ReadSeeker
+	ReplayableBody
+}
+
 // ReaderOnly wraps an io.Reader to hide io.Closer, preventing http.NewRequest
 // from type-asserting io.ReadCloser and closing the underlying BodyStorage.
+// When the wrapped reader supports io.ReadSeeker / ReplayableBody, those
+// capabilities are preserved without exposing io.Closer.
 func ReaderOnly(r io.Reader) io.Reader {
+	if rs, ok := r.(io.ReadSeeker); ok {
+		if rb, ok := r.(ReplayableBody); ok {
+			return readerOnlyReadSeekerReplayable{ReadSeeker: rs, ReplayableBody: rb}
+		}
+		return struct{ io.ReadSeeker }{rs}
+	}
 	return struct{ io.Reader }{r}
 }
 

@@ -110,7 +110,11 @@ func (a *TaskAdaptor) BuildRequestHeader(c *gin.Context, req *http.Request, info
 
 	proxy := ""
 	if info != nil {
-		proxy = info.ChannelSetting.Proxy
+		var proxyErr error
+		proxy, proxyErr = service.ResolveChannelProxyURL(info.ChannelSetting)
+		if proxyErr != nil {
+			return fmt.Errorf("resolve channel proxy failed: %w", proxyErr)
+		}
 	}
 	token, err := vertexcore.AcquireAccessToken(*adc, proxy)
 	if err != nil {

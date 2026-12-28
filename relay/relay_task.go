@@ -19,6 +19,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -223,7 +224,14 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// 9. 发送请求
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
+		var apiErr *types.NewAPIError
+		if errors.As(err, &apiErr) && types.IsSkipRetryError(apiErr) {
+			return nil, service.TaskErrorWrapperLocal(err, "do_request_failed", http.StatusGatewayTimeout)
+		}
 		return nil, service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
+	}
+	if resp != nil && resp.Body != nil {
+		defer resp.Body.Close()
 	}
 	if resp != nil && resp.StatusCode != http.StatusOK {
 		responseBody, _ := io.ReadAll(resp.Body)
@@ -241,6 +249,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// 11. 解析响应
 	upstreamTaskID, taskData, taskErr := adaptor.DoResponse(c, resp, info)
 	if taskErr != nil {
+		// Upstream already returned HTTP 200 (task likely created and billed);
+		// prevent outer channel retry when body reading or JSON parsing fails.
+		if resp != nil && resp.StatusCode == http.StatusOK && taskErr.StatusCode/100 == 5 {
+			taskErr.LocalError = true
+		}
 		return nil, taskErr
 	}
 
@@ -450,7 +463,11 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	if channelModel.GetBaseURL() != "" {
 		baseURL = channelModel.GetBaseURL()
 	}
-	proxy := channelModel.GetSetting().Proxy
+	proxy, proxyErr := service.ResolveChannelProxyURL(channelModel.GetSetting())
+	if proxyErr != nil {
+		common.SysLog(fmt.Sprintf("resolve channel proxy failed for channel #%d: %v", channelModel.Id, proxyErr))
+		return nil
+	}
 	adaptor := GetTaskAdaptor(constant.TaskPlatform(strconv.Itoa(channelModel.Type)))
 	if adaptor == nil {
 		return nil

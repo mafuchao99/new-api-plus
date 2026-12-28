@@ -62,7 +62,11 @@ func RefreshCodexChannelCredential(ctx context.Context, channelID int, opts Code
 	refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	res, err := RefreshCodexOAuthTokenWithProxy(refreshCtx, oauthKey.RefreshToken, ch.GetSetting().Proxy)
+	proxyURL, proxyErr := ResolveChannelProxyURL(ch.GetSetting())
+	if proxyErr != nil {
+		return nil, nil, proxyErr
+	}
+	res, err := RefreshCodexOAuthTokenWithProxy(refreshCtx, oauthKey.RefreshToken, proxyURL)
 	if err != nil {
 		return nil, nil, err
 	}

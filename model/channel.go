@@ -944,6 +944,21 @@ func (channel *Channel) ValidateSettings() error {
 		if err != nil {
 			return err
 		}
+		if err := channelParams.ValidateProxy(); err != nil {
+			return err
+		}
+		if DB != nil {
+			switch channelParams.EffectiveProxyMode() {
+			case dto.ChannelProxyModeProxy:
+				if _, err := GetProxyById(channelParams.ProxyID); err != nil {
+					return fmt.Errorf("selected proxy #%d not found", channelParams.ProxyID)
+				}
+			case dto.ChannelProxyModePool:
+				if _, err := GetProxyPoolWithItems(channelParams.ProxyPoolID); err != nil {
+					return fmt.Errorf("selected proxy pool #%d not found", channelParams.ProxyPoolID)
+				}
+			}
+		}
 	}
 	channelOtherSettings := &dto.ChannelOtherSettings{}
 	if channel.OtherSettings != "" {

@@ -432,6 +432,8 @@ const EditChannelModal = (props) => {
   const initialModelsRef = useRef([]);
   const initialModelMappingRef = useRef('');
   const initialStatusCodeMappingRef = useRef('');
+  const originalSettingRef = useRef({});
+  const proxyInputEditedRef = useRef(false);
   const doubaoCodingPlanDeprecationMessage =
     'Doubao Coding Plan 不再允许新增。根据火山方舟文档，Coding 套餐额度仅适用于 AI Coding 产品内调用，不适用于单独 API 调用；在非 AI Coding 产品中使用对应的 Base URL 和 API Key 可能被视为违规，并可能导致订阅停用或账号封禁。';
   const canKeepDeprecatedDoubaoCodingPlan =
@@ -521,6 +523,9 @@ const EditChannelModal = (props) => {
 
   // 处理渠道额外设置的更新
   const handleChannelSettingsChange = (key, value) => {
+    if (key === 'proxy') {
+      proxyInputEditedRef.current = true;
+    }
     // 更新内部状态
     setChannelSettings((prev) => ({ ...prev, [key]: value }));
 
@@ -532,8 +537,12 @@ const EditChannelModal = (props) => {
     // 同步更新inputs状态
     setInputs((prev) => ({ ...prev, [key]: value }));
 
-    // 生成setting JSON并更新
-    const newSettings = { ...channelSettings, [key]: value };
+    // 生成setting JSON并更新（始终合并原始 setting，避免丢失托管代理/代理池等扩展字段）
+    const newSettings = {
+      ...originalSettingRef.current,
+      ...channelSettings,
+      [key]: value,
+    };
     const settingsJson = JSON.stringify(newSettings);
     handleInputChange('setting', settingsJson);
   };
@@ -856,9 +865,18 @@ const EditChannelModal = (props) => {
         setMultiToSingle(false);
       }
       // 解析渠道额外设置并合并到data中
+      originalSettingRef.current = {};
+      proxyInputEditedRef.current = false;
       if (data.setting) {
         try {
           const parsedSettings = JSON.parse(data.setting);
+          if (
+            parsedSettings &&
+            typeof parsedSettings === 'object' &&
+            !Array.isArray(parsedSettings)
+          ) {
+            originalSettingRef.current = { ...parsedSettings };
+          }
           data.force_format = parsedSettings.force_format || false;
           data.thinking_to_content =
             parsedSettings.thinking_to_content || false;
@@ -1303,6 +1321,8 @@ const EditChannelModal = (props) => {
     fetchGroups().then();
     if (!isEdit) {
       initialBaseUrlRef.current = '';
+      originalSettingRef.current = {};
+      proxyInputEditedRef.current = false;
       setInputs(originInputs);
       if (formApiRef.current) {
         formApiRef.current.setValues(originInputs);
@@ -1739,15 +1759,54 @@ const EditChannelModal = (props) => {
       localInputs.other = 'v2.1';
     }
 
-    // 生成渠道额外设置JSON
+    // 生成渠道额外设置JSON（以加载渠道时的 originalSettingRef 为基准合并，
+    // 防止 Semi Form 未注册字段或 handleChannelSettingsChange 丢弃托管代理/代理池绑定）
+    let existingExtraSettings = { ...originalSettingRef.current };
+    if (Object.keys(existingExtraSettings).length === 0 && localInputs.setting) {
+      try {
+        const parsed = JSON.parse(localInputs.setting);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existingExtraSettings = parsed;
+        }
+      } catch (error) {
+        console.error('解析已有渠道设置失败:', error);
+      }
+    }
+    const nextProxy = (localInputs.proxy || '').trim();
     const channelExtraSettings = {
+      ...existingExtraSettings,
       force_format: localInputs.force_format || false,
       thinking_to_content: localInputs.thinking_to_content || false,
-      proxy: localInputs.proxy || '',
+      proxy: nextProxy,
       pass_through_body_enabled: localInputs.pass_through_body_enabled || false,
       system_prompt: localInputs.system_prompt || '',
       system_prompt_override: localInputs.system_prompt_override || false,
     };
+    const existingProxyMode = String(
+      existingExtraSettings.proxy_mode || '',
+    )
+      .trim()
+      .toLowerCase();
+    if (
+      (existingProxyMode === 'proxy' || existingProxyMode === 'pool') &&
+      (!proxyInputEditedRef.current || nextProxy === '')
+    ) {
+      // Preserve managed proxy / proxy pool binding when Classic proxy input is untouched or empty.
+      channelExtraSettings.proxy = '';
+      channelExtraSettings.proxy_mode = existingExtraSettings.proxy_mode;
+      channelExtraSettings.proxy_id = existingExtraSettings.proxy_id;
+      channelExtraSettings.proxy_pool_id = existingExtraSettings.proxy_pool_id;
+    } else if (nextProxy !== '') {
+      channelExtraSettings.proxy_mode = 'custom';
+      delete channelExtraSettings.proxy_id;
+      delete channelExtraSettings.proxy_pool_id;
+    } else {
+      // Clearing a custom proxy switches back to direct so backend validation accepts it.
+      channelExtraSettings.proxy = '';
+      channelExtraSettings.proxy_mode = 'direct';
+      delete channelExtraSettings.proxy_id;
+      delete channelExtraSettings.proxy_pool_id;
+    }
     localInputs.setting = JSON.stringify(channelExtraSettings);
 
     // 处理 settings 字段（包括企业账户设置和字段透传控制）

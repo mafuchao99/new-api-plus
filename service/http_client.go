@@ -2,14 +2,19 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"golang.org/x/net/proxy"
@@ -21,6 +26,29 @@ var (
 	proxyClients    = make(map[string]*http.Client)
 )
 
+func isSameOrigin(a *url.URL, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func stripSensitiveHeaders(req *http.Request) {
+	if req == nil {
+		return
+	}
+	for _, header := range []string{
+		"Authorization",
+		"Proxy-Authorization",
+		"X-Api-Key",
+		"X-Goog-Api-Key",
+		"Api-Key",
+		"Referer",
+	} {
+		req.Header.Del(header)
+	}
+}
+
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	fetchSetting := system_setting.GetFetchSetting()
 	urlStr := req.URL.String()
@@ -29,6 +57,26 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	}
 	if len(via) >= 10 {
 		return fmt.Errorf("stopped after 10 redirects")
+	}
+	if len(via) > 0 {
+		// Always compare against the initial request origin (via[0]) because net/http
+		// copies headers from via[0] on every hop. Also check if any prior hop crossed origin.
+		initialURL := via[0].URL
+		crossedOrigin := !isSameOrigin(req.URL, initialURL)
+		if !crossedOrigin {
+			for _, hop := range via[1:] {
+				if !isSameOrigin(hop.URL, initialURL) {
+					crossedOrigin = true
+					break
+				}
+			}
+		}
+		if crossedOrigin {
+			stripSensitiveHeaders(req)
+			if req.Body != nil {
+				return fmt.Errorf("cross-origin redirect with request body blocked")
+			}
+		}
 	}
 	return nil
 }
@@ -84,16 +132,193 @@ func GetHttpClientWithProxy(proxyURL string) (*http.Client, error) {
 	return NewProxyHttpClient(proxyURL)
 }
 
-// ResetProxyClientCache 清空代理客户端缓存，确保下次使用时重新初始化
-func ResetProxyClientCache() {
+// GetHttpClientForChannelSetting resolves the effective proxy (direct, custom,
+// single managed proxy, or proxy pool) for a channel and returns the matching
+// HTTP client.
+func GetHttpClientForChannelSetting(setting dto.ChannelSettings) (*http.Client, error) {
+	proxyURL, err := ResolveChannelProxyURL(setting)
+	if err != nil {
+		return nil, err
+	}
+	return GetHttpClientWithProxy(proxyURL)
+}
+
+// EvictProxyHttpClient closes idle connections and evicts a single proxy URL
+// from the cached client map (called when a proxy node is updated or deleted).
+func EvictProxyHttpClient(proxyURL string) {
+	if proxyURL == "" {
+		return
+	}
 	proxyClientLock.Lock()
-	defer proxyClientLock.Unlock()
-	for _, client := range proxyClients {
+	client, ok := proxyClients[proxyURL]
+	if ok {
+		delete(proxyClients, proxyURL)
+	}
+	proxyClientLock.Unlock()
+	if ok && client != nil {
 		if transport, ok := client.Transport.(*http.Transport); ok && transport != nil {
 			transport.CloseIdleConnections()
 		}
 	}
+}
+
+// ResetProxyClientCache 清空代理客户端缓存，确保下次使用时重新初始化
+func ResetProxyClientCache() {
+	proxyClientLock.Lock()
+	oldClients := proxyClients
 	proxyClients = make(map[string]*http.Client)
+	proxyClientLock.Unlock()
+	for _, client := range oldClients {
+		if client == nil {
+			continue
+		}
+		if transport, ok := client.Transport.(*http.Transport); ok && transport != nil {
+			transport.CloseIdleConnections()
+		}
+	}
+}
+
+func isDisallowedPrivateIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+}
+
+func ValidateProxyDialHost(host string) error {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return fmt.Errorf("proxy host is required")
+	}
+	if strings.ContainsAny(trimmed, "\r\n\t /\\") {
+		return fmt.Errorf("proxy host contains invalid characters")
+	}
+	if common.GetEnvOrDefaultBool("PROXY_DISALLOW_PRIVATE_IP", false) {
+		if ip := net.ParseIP(trimmed); ip != nil {
+			if isDisallowedPrivateIP(ip) {
+				return fmt.Errorf("private or loopback proxy host is disallowed by PROXY_DISALLOW_PRIVATE_IP")
+			}
+		} else if strings.EqualFold(trimmed, "localhost") || strings.HasSuffix(strings.ToLower(trimmed), ".local") {
+			return fmt.Errorf("localhost proxy host is disallowed by PROXY_DISALLOW_PRIVATE_IP")
+		}
+	}
+	return nil
+}
+
+// NewProxyBaseDialer returns a net.Dialer that enforces PROXY_DISALLOW_PRIVATE_IP
+// against resolved IP addresses at connection time (preventing DNS rebinding to
+// private/loopback/metadata endpoints when the restriction is enabled).
+func NewProxyBaseDialer() *net.Dialer {
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	if common.GetEnvOrDefaultBool("PROXY_DISALLOW_PRIVATE_IP", false) {
+		dialer.Control = func(network, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				host = address
+			}
+			if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil && isDisallowedPrivateIP(ip) {
+				return errors.New("proxy resolved IP is private or loopback and disallowed by PROXY_DISALLOW_PRIVATE_IP")
+			}
+			return nil
+		}
+	}
+	return dialer
+}
+
+func buildProxyTransport(proxyURL string) (*http.Transport, error) {
+	parsedURL, err := url.Parse(proxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy url syntax (%s)", model.MaskProxyURL(proxyURL))
+	}
+	if err := ValidateProxyDialHost(parsedURL.Hostname()); err != nil {
+		return nil, err
+	}
+
+	switch parsedURL.Scheme {
+	case "http", "https":
+		if parsedURL.Host == "" {
+			return nil, fmt.Errorf("proxy host is required")
+		}
+		baseDialer := NewProxyBaseDialer()
+		transport := &http.Transport{
+			MaxIdleConns:        common.RelayMaxIdleConns,
+			MaxIdleConnsPerHost: common.RelayMaxIdleConnsPerHost,
+			IdleConnTimeout:     time.Duration(common.RelayIdleConnTimeout) * time.Second,
+			ForceAttemptHTTP2:   true,
+			Proxy:               http.ProxyURL(parsedURL),
+			DialContext:         baseDialer.DialContext,
+		}
+		applyRelayHTTP2Config(transport)
+		if common.TLSInsecureSkipVerify {
+			transport.TLSClientConfig = common.InsecureTLSConfig
+		}
+		return transport, nil
+
+	case "socks5", "socks5h":
+		if parsedURL.Host == "" {
+			return nil, fmt.Errorf("proxy host is required")
+		}
+		var auth *proxy.Auth
+		if parsedURL.User != nil {
+			auth = &proxy.Auth{
+				User:     parsedURL.User.Username(),
+				Password: "",
+			}
+			if password, ok := parsedURL.User.Password(); ok {
+				auth.Password = password
+			}
+		}
+
+		// proxy.SOCKS5 uses tcp, so DNS resolution goes through the SOCKS5 proxy.
+		dialer, err := proxy.SOCKS5("tcp", parsedURL.Host, auth, NewProxyBaseDialer())
+		if err != nil {
+			return nil, err
+		}
+
+		transport := &http.Transport{
+			MaxIdleConns:        common.RelayMaxIdleConns,
+			MaxIdleConnsPerHost: common.RelayMaxIdleConnsPerHost,
+			IdleConnTimeout:     time.Duration(common.RelayIdleConnTimeout) * time.Second,
+			ForceAttemptHTTP2:   true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if cd, ok := dialer.(proxy.ContextDialer); ok {
+					return cd.DialContext(ctx, network, addr)
+				}
+				return dialer.Dial(network, addr)
+			},
+		}
+		applyRelayHTTP2Config(transport)
+		if common.TLSInsecureSkipVerify {
+			transport.TLSClientConfig = common.InsecureTLSConfig
+		}
+		return transport, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme: %s, must be http, https, socks5 or socks5h", parsedURL.Scheme)
+	}
+}
+
+// NewProxyHttpClientWithTimeout creates an uncached proxy HTTP client with a
+// custom timeout (used for health/quality probes so probe traffic does not
+// pollute the shared relay client cache). Caller should call
+// CloseIdleConnections on the transport when finished.
+func NewProxyHttpClientWithTimeout(proxyURL string, timeout time.Duration) (*http.Client, *http.Transport, error) {
+	transport, err := buildProxyTransport(proxyURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	transport.MaxIdleConns = 4
+	transport.MaxIdleConnsPerHost = 4
+	transport.DisableKeepAlives = true
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       timeout,
+		CheckRedirect: checkRedirect,
+	}
+	return client, transport, nil
 }
 
 // NewProxyHttpClient 创建支持代理的 HTTP 客户端
@@ -112,76 +337,26 @@ func NewProxyHttpClient(proxyURL string) (*http.Client, error) {
 	}
 	proxyClientLock.Unlock()
 
-	parsedURL, err := url.Parse(proxyURL)
+	transport, err := buildProxyTransport(proxyURL)
 	if err != nil {
 		return nil, err
 	}
 
-	switch parsedURL.Scheme {
-	case "http", "https":
-		transport := &http.Transport{
-			MaxIdleConns:        common.RelayMaxIdleConns,
-			MaxIdleConnsPerHost: common.RelayMaxIdleConnsPerHost,
-			IdleConnTimeout:     time.Duration(common.RelayIdleConnTimeout) * time.Second,
-			ForceAttemptHTTP2:   true,
-			Proxy:               http.ProxyURL(parsedURL),
-		}
-		applyRelayHTTP2Config(transport)
-		if common.TLSInsecureSkipVerify {
-			transport.TLSClientConfig = common.InsecureTLSConfig
-		}
-		client := &http.Client{
-			Transport:     transport,
-			CheckRedirect: checkRedirect,
-		}
-		client.Timeout = time.Duration(common.RelayTimeout) * time.Second
-		proxyClientLock.Lock()
-		proxyClients[proxyURL] = client
-		proxyClientLock.Unlock()
-		return client, nil
-
-	case "socks5", "socks5h":
-		// 获取认证信息
-		var auth *proxy.Auth
-		if parsedURL.User != nil {
-			auth = &proxy.Auth{
-				User:     parsedURL.User.Username(),
-				Password: "",
-			}
-			if password, ok := parsedURL.User.Password(); ok {
-				auth.Password = password
-			}
-		}
-
-		// 创建 SOCKS5 代理拨号器
-		// proxy.SOCKS5 使用 tcp 参数，所有 TCP 连接包括 DNS 查询都将通过代理进行。行为与 socks5h 相同
-		dialer, err := proxy.SOCKS5("tcp", parsedURL.Host, auth, proxy.Direct)
-		if err != nil {
-			return nil, err
-		}
-
-		transport := &http.Transport{
-			MaxIdleConns:        common.RelayMaxIdleConns,
-			MaxIdleConnsPerHost: common.RelayMaxIdleConnsPerHost,
-			IdleConnTimeout:     time.Duration(common.RelayIdleConnTimeout) * time.Second,
-			ForceAttemptHTTP2:   true,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return dialer.Dial(network, addr)
-			},
-		}
-		applyRelayHTTP2Config(transport)
-		if common.TLSInsecureSkipVerify {
-			transport.TLSClientConfig = common.InsecureTLSConfig
-		}
-
-		client := &http.Client{Transport: transport, CheckRedirect: checkRedirect}
-		client.Timeout = time.Duration(common.RelayTimeout) * time.Second
-		proxyClientLock.Lock()
-		proxyClients[proxyURL] = client
-		proxyClientLock.Unlock()
-		return client, nil
-
-	default:
-		return nil, fmt.Errorf("unsupported proxy scheme: %s, must be http, https, socks5 or socks5h", parsedURL.Scheme)
+	client := &http.Client{
+		Transport:     transport,
+		CheckRedirect: checkRedirect,
 	}
+	if common.RelayTimeout > 0 {
+		client.Timeout = time.Duration(common.RelayTimeout) * time.Second
+	}
+
+	proxyClientLock.Lock()
+	if existing, ok := proxyClients[proxyURL]; ok {
+		proxyClientLock.Unlock()
+		transport.CloseIdleConnections()
+		return existing, nil
+	}
+	proxyClients[proxyURL] = client
+	proxyClientLock.Unlock()
+	return client, nil
 }

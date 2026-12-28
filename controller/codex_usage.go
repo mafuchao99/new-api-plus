@@ -99,7 +99,7 @@ func fetchCodexChannelWhamData(
 		return
 	}
 
-	client, err := service.NewProxyHttpClient(ch.GetSetting().Proxy)
+	client, err := service.GetHttpClientForChannelSetting(ch.GetSetting())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -119,8 +119,10 @@ func fetchCodexChannelWhamData(
 		refreshCtx, refreshCancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 		defer refreshCancel()
 
-		res, refreshErr := service.RefreshCodexOAuthTokenWithProxy(refreshCtx, oauthKey.RefreshToken, ch.GetSetting().Proxy)
-		if refreshErr == nil {
+		proxyURL, proxyErr := service.ResolveChannelProxyURL(ch.GetSetting())
+		if proxyErr != nil {
+			common.SysError(logPrefix + ": resolve proxy for token refresh failed: " + proxyErr.Error())
+		} else if res, refreshErr := service.RefreshCodexOAuthTokenWithProxy(refreshCtx, oauthKey.RefreshToken, proxyURL); refreshErr == nil {
 			oauthKey.AccessToken = res.AccessToken
 			oauthKey.RefreshToken = res.RefreshToken
 			oauthKey.LastRefresh = time.Now().Format(time.RFC3339)

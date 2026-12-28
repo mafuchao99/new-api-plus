@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
@@ -67,7 +68,10 @@ func updateVideoSingleTask(ctx context.Context, adaptor channel.TaskAdaptor, cha
 	if channel.GetBaseURL() != "" {
 		baseURL = channel.GetBaseURL()
 	}
-	proxy := channel.GetSetting().Proxy
+	proxy, err := service.ResolveChannelProxyURL(channel.GetSetting())
+	if err != nil {
+		return fmt.Errorf("resolve channel proxy failed for channel #%d: %w", channel.Id, err)
+	}
 
 	task := taskM[taskId]
 	if task == nil {

@@ -116,16 +116,17 @@ type responsesWSSession struct {
 	clientWriteBudget helper.StreamWriteBudget
 
 	// Serial request-worker state describing the established upstream connection.
-	lastResponseID    string
-	lockedModel       string
-	lockedChannelID   int
-	lockedGroup       string
-	lockedKey         string
-	lockedKeyIndex    int
-	lockedRouteLineID int
-	lockedRouteSlotID int
-	lockedContext     map[appconstant.ContextKey]any
-	lockedRoute       dto.AdvancedCustomRoute
+	lastResponseID         string
+	lockedModel            string
+	lockedChannelID        int
+	lockedGroup            string
+	lockedKey              string
+	lockedKeyIndex         int
+	lockedRouteLineID      int
+	lockedRouteSlotID      int
+	lockedContext          map[appconstant.ContextKey]any
+	lockedRoute            dto.AdvancedCustomRoute
+	lockedProxyFingerprint string
 }
 
 func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner ResponsesWSRequestRunner) *types.NewAPIError {
@@ -426,6 +427,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					s.lockedContext[key] = value
 				}
 			}
+			s.lockedProxyFingerprint = service.GetProxyManager().ComputeChannelProxyFingerprint(channel.GetSetting())
 			s.registerChannelClose(channel.Id)
 			s.startTargetReader(target)
 			apiErr = nil
@@ -752,8 +754,20 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, modelName 
 		!reflect.DeepEqual(channel.GetHeaderOverride(), s.lockedContext[appconstant.ContextKeyChannelHeaderOverride]) {
 		return types.NewErrorWithStatusCode(errors.New("upstream connection settings changed; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 	}
-	if previous, ok := s.lockedContext[appconstant.ContextKeyChannelSetting].(dto.ChannelSettings); ok && previous.Proxy != channel.GetSetting().Proxy {
-		return types.NewErrorWithStatusCode(errors.New("upstream proxy changed; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	if previous, ok := s.lockedContext[appconstant.ContextKeyChannelSetting].(dto.ChannelSettings); ok {
+		current := channel.GetSetting()
+		if previous.EffectiveProxyMode() != current.EffectiveProxyMode() ||
+			previous.Proxy != current.Proxy ||
+			previous.ProxyID != current.ProxyID ||
+			previous.ProxyPoolID != current.ProxyPoolID {
+			return types.NewErrorWithStatusCode(errors.New("upstream proxy changed; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+		}
+		if s.lockedProxyFingerprint != "" {
+			currentFingerprint := service.GetProxyManager().ComputeChannelProxyFingerprint(current)
+			if currentFingerprint != s.lockedProxyFingerprint {
+				return types.NewErrorWithStatusCode(errors.New("upstream proxy configuration changed; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+			}
+		}
 	}
 	otherSettings := channel.GetOtherSettings()
 	var currentRoute dto.AdvancedCustomRoute

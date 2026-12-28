@@ -22,7 +22,8 @@ const (
 	SystemTaskTypeMidjourneyPoll = "midjourney_poll"
 	SystemTaskTypeAsyncTaskPoll  = "async_task_poll"
 
-	SystemTaskTypeUpstreamBalance = "upstream_balance"
+	SystemTaskTypeUpstreamBalance  = "upstream_balance"
+	SystemTaskTypeProxyHealthCheck = "proxy_health_check"
 )
 
 var ErrSystemTaskLockLost = errors.New("system task lock lost")
