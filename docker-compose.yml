@@ -24,7 +24,7 @@ services:
     restart: always
     command: --log-dir /app/logs
     ports:
-      - "${NEW_API_PORT:-3000}:3000"
+      - "127.0.0.1:${NEW_API_PORT:-3000}:3000"
     volumes:
       - ./data:/data
       - ./logs:/app/logs
@@ -82,7 +82,7 @@ services:
     networks:
       - new-api-network
     ports:
-      - "15432:5432"  # Host port for accessing PostgreSQL from outside Docker
+      - "127.0.0.1:15432:5432"  # Host port for accessing PostgreSQL locally (avoid public exposure)
 
 #  mysql:
 #    image: mysql:8.2
