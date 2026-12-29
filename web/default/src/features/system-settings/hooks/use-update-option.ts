@@ -36,6 +36,8 @@ const STATUS_RELATED_KEYS = [
   'general_setting.quota_display_type',
   'general_setting.custom_currency_symbol',
   'general_setting.custom_currency_exchange_rate',
+  'console_setting.sub2_hub_enabled',
+  'console_setting.sub2_hub_url',
 ]
 
 export function useUpdateOption() {

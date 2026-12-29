@@ -174,6 +174,10 @@ export type ContentSettings = {
   'console_setting.announcements_enabled': boolean
   'console_setting.faq_enabled': boolean
   'console_setting.uptime_kuma_enabled': boolean
+  'console_setting.sub2_hub_enabled': boolean
+  'console_setting.sub2_hub_url': string
+  'console_setting.sub2_hub_embed_secret': string
+  'console_setting.sub2_hub_secret_configured': boolean
   DataExportEnabled: boolean
   DataExportDefaultTime: string
   DataExportInterval: number

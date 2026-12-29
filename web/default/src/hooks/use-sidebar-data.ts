@@ -33,6 +33,7 @@ import {
   ServerCog,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Ticket,
   User,
   Users,
@@ -41,6 +42,7 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import type { SidebarData } from '@/components/layout/types'
+import { useStatus } from '@/hooks/use-status'
 import { ROLE } from '@/lib/roles'
 
 /**
@@ -51,6 +53,10 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(): SidebarData {
   const { t } = useTranslation()
+  const { status } = useStatus()
+  const sub2HubEnabled = Boolean(
+    status?.sub2_hub_enabled ?? status?.data?.sub2_hub_enabled
+  )
 
   return {
     navGroups: [
@@ -89,6 +95,15 @@ export function useSidebarData(): SidebarData {
             url: '/performance-health',
             icon: HeartPulse,
           },
+          ...(sub2HubEnabled
+            ? [
+                {
+                  title: t('Line Quality'),
+                  url: '/line-quality',
+                  icon: ShieldCheck,
+                },
+              ]
+            : []),
           {
             title: t('API Keys'),
             url: '/keys',

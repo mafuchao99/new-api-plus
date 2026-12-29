@@ -304,3 +304,27 @@ func validateUptimeKumaGroups(groupsStr string) error {
 func GetUptimeKumaGroups() []map[string]interface{} {
 	return getJSONList(GetConsoleSetting().UptimeKumaGroups)
 }
+
+func ValidateSub2HubURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil
+	}
+	if len(trimmed) > 500 {
+		return fmt.Errorf("sub2-hub 地址长度不能超过 500 字符")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("sub2-hub 地址格式不正确：%s", err.Error())
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return fmt.Errorf("sub2-hub 地址必须是以 http:// 或 https:// 开头的完整 URL")
+	}
+	lower := strings.ToLower(trimmed)
+	for _, d := range dangerousChars {
+		if strings.Contains(lower, d) {
+			return fmt.Errorf("sub2-hub 地址包含不允许的内容")
+		}
+	}
+	return nil
+}

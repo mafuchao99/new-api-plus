@@ -24,6 +24,7 @@ import { ChatSettingsSection } from './chat-settings-section'
 import { DashboardSection } from './dashboard-section'
 import { DrawingSettingsSection } from './drawing-settings-section'
 import { FAQSection } from './faq-section'
+import { Sub2HubSection } from './sub2-hub-section'
 import { UptimeKumaSection } from './uptime-kuma-section'
 
 /**
@@ -90,6 +91,19 @@ const CONTENT_SECTIONS = [
       <UptimeKumaSection
         enabled={settings['console_setting.uptime_kuma_enabled']}
         data={settings['console_setting.uptime_kuma_groups']}
+      />
+    ),
+  },
+  {
+    id: 'sub2-hub',
+    titleKey: 'Line Quality',
+    build: (settings: ContentSettings) => (
+      <Sub2HubSection
+        enabled={settings['console_setting.sub2_hub_enabled']}
+        url={settings['console_setting.sub2_hub_url']}
+        secretConfigured={
+          settings['console_setting.sub2_hub_secret_configured']
+        }
       />
     ),
   },

@@ -52,6 +52,7 @@ import { Route as AuthenticatedProfileIndexRouteImport } from './routes/_authent
 import { Route as AuthenticatedPlaygroundIndexRouteImport } from './routes/_authenticated/playground/index'
 import { Route as AuthenticatedPerformanceHealthIndexRouteImport } from './routes/_authenticated/performance-health/index'
 import { Route as AuthenticatedModelsIndexRouteImport } from './routes/_authenticated/models/index'
+import { Route as AuthenticatedLineQualityIndexRouteImport } from './routes/_authenticated/line-quality/index'
 import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
 import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
 import { Route as AuthenticatedConsumptionSummaryIndexRouteImport } from './routes/_authenticated/consumption-summary/index'
@@ -305,6 +306,12 @@ const AuthenticatedModelsIndexRoute =
     path: '/models/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedLineQualityIndexRoute =
+  AuthenticatedLineQualityIndexRouteImport.update({
+    id: '/line-quality/',
+    path: '/line-quality/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedKeysIndexRoute = AuthenticatedKeysIndexRouteImport.update({
   id: '/keys/',
   path: '/keys/',
@@ -491,6 +498,7 @@ export interface FileRoutesByFullPath {
   '/consumption-summary/': typeof AuthenticatedConsumptionSummaryIndexRoute
   '/dashboard/': typeof AuthenticatedDashboardIndexRoute
   '/keys/': typeof AuthenticatedKeysIndexRoute
+  '/line-quality/': typeof AuthenticatedLineQualityIndexRoute
   '/models/': typeof AuthenticatedModelsIndexRoute
   '/performance-health/': typeof AuthenticatedPerformanceHealthIndexRoute
   '/playground/': typeof AuthenticatedPlaygroundIndexRoute
@@ -558,6 +566,7 @@ export interface FileRoutesByTo {
   '/consumption-summary': typeof AuthenticatedConsumptionSummaryIndexRoute
   '/dashboard': typeof AuthenticatedDashboardIndexRoute
   '/keys': typeof AuthenticatedKeysIndexRoute
+  '/line-quality': typeof AuthenticatedLineQualityIndexRoute
   '/models': typeof AuthenticatedModelsIndexRoute
   '/performance-health': typeof AuthenticatedPerformanceHealthIndexRoute
   '/playground': typeof AuthenticatedPlaygroundIndexRoute
@@ -629,6 +638,7 @@ export interface FileRoutesById {
   '/_authenticated/consumption-summary/': typeof AuthenticatedConsumptionSummaryIndexRoute
   '/_authenticated/dashboard/': typeof AuthenticatedDashboardIndexRoute
   '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
+  '/_authenticated/line-quality/': typeof AuthenticatedLineQualityIndexRoute
   '/_authenticated/models/': typeof AuthenticatedModelsIndexRoute
   '/_authenticated/performance-health/': typeof AuthenticatedPerformanceHealthIndexRoute
   '/_authenticated/playground/': typeof AuthenticatedPlaygroundIndexRoute
@@ -699,6 +709,7 @@ export interface FileRouteTypes {
     | '/consumption-summary/'
     | '/dashboard/'
     | '/keys/'
+    | '/line-quality/'
     | '/models/'
     | '/performance-health/'
     | '/playground/'
@@ -766,6 +777,7 @@ export interface FileRouteTypes {
     | '/consumption-summary'
     | '/dashboard'
     | '/keys'
+    | '/line-quality'
     | '/models'
     | '/performance-health'
     | '/playground'
@@ -836,6 +848,7 @@ export interface FileRouteTypes {
     | '/_authenticated/consumption-summary/'
     | '/_authenticated/dashboard/'
     | '/_authenticated/keys/'
+    | '/_authenticated/line-quality/'
     | '/_authenticated/models/'
     | '/_authenticated/performance-health/'
     | '/_authenticated/playground/'
@@ -1194,6 +1207,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedModelsIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/line-quality/': {
+      id: '/_authenticated/line-quality/'
+      path: '/line-quality'
+      fullPath: '/line-quality/'
+      preLoaderRoute: typeof AuthenticatedLineQualityIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/keys/': {
       id: '/_authenticated/keys/'
       path: '/keys'
@@ -1468,6 +1488,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedConsumptionSummaryIndexRoute: typeof AuthenticatedConsumptionSummaryIndexRoute
   AuthenticatedDashboardIndexRoute: typeof AuthenticatedDashboardIndexRoute
   AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
+  AuthenticatedLineQualityIndexRoute: typeof AuthenticatedLineQualityIndexRoute
   AuthenticatedModelsIndexRoute: typeof AuthenticatedModelsIndexRoute
   AuthenticatedPerformanceHealthIndexRoute: typeof AuthenticatedPerformanceHealthIndexRoute
   AuthenticatedPlaygroundIndexRoute: typeof AuthenticatedPlaygroundIndexRoute
@@ -1497,6 +1518,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
     AuthenticatedConsumptionSummaryIndexRoute,
   AuthenticatedDashboardIndexRoute: AuthenticatedDashboardIndexRoute,
   AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
+  AuthenticatedLineQualityIndexRoute: AuthenticatedLineQualityIndexRoute,
   AuthenticatedModelsIndexRoute: AuthenticatedModelsIndexRoute,
   AuthenticatedPerformanceHealthIndexRoute:
     AuthenticatedPerformanceHealthIndexRoute,

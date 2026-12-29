@@ -41,6 +41,7 @@ func SetApiRouter(router *gin.Engine) {
 			perfMetricsRoute.GET("", controller.GetPerfMetrics)
 		}
 		apiRouter.GET("/perf-metrics/routes/summary", middleware.UserAuth(), controller.GetRoutePerfMetricsSummary)
+		apiRouter.GET("/sub2-hub/embed-url", middleware.UserAuth(), controller.GetSub2HubEmbedURL)
 		apiRouter.GET("/rankings", middleware.HeaderNavModuleAuth("rankings"), controller.GetRankings)
 		apiRouter.GET("/verification", middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), controller.SendEmailVerification)
 		apiRouter.GET("/reset_password", middleware.CriticalRateLimit(), middleware.TurnstileCheck(), controller.SendPasswordResetEmail)

@@ -101,10 +101,16 @@ func GetOptions(c *gin.Context) {
 		}
 	}
 	common.OptionMapRWMutex.Unlock()
-	options = append(options, &model.Option{
-		Key:   "CompletionRatioMeta",
-		Value: buildCompletionRatioMetaValue(optionValues),
-	})
+	options = append(options,
+		&model.Option{
+			Key:   "CompletionRatioMeta",
+			Value: buildCompletionRatioMetaValue(optionValues),
+		},
+		&model.Option{
+			Key:   "console_setting.sub2_hub_secret_configured",
+			Value: strconv.FormatBool(strings.TrimSpace(console_setting.GetConsoleSetting().Sub2HubEmbedSecret) != ""),
+		},
+	)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -331,6 +337,25 @@ func UpdateOption(c *gin.Context) {
 			})
 			return
 		}
+	case "console_setting.sub2_hub_url":
+		trimmedURL := strings.TrimSpace(option.Value.(string))
+		err = console_setting.ValidateSub2HubURL(trimmedURL)
+		if err != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": err.Error(),
+			})
+			return
+		}
+		option.Value = trimmedURL
+	case "console_setting.sub2_hub_embed_secret":
+		option.Value = strings.TrimSpace(option.Value.(string))
+	case "console_setting.sub2_hub_secret_configured":
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "只读状态字段不允许直接修改",
+		})
+		return
 	}
 	err = model.UpdateOption(option.Key, option.Value.(string))
 	if err != nil {
